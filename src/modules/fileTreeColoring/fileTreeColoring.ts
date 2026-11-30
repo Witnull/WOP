@@ -218,7 +218,8 @@ export class FileTreeColoringModule {
         this.plugin.registerEvent(
             this.plugin.app.workspace.on("layout-change", () => {
                 if (this.plugin.settings.fileTreeColoring.enabled) {
-                    this.refresh();
+                    this.startObserver();
+                    this.scheduleApply();
                 }
             }),
         );
@@ -342,6 +343,7 @@ export class FileTreeColoringModule {
             item.style.removeProperty("--wop-filetree-bg");
             item.style.removeProperty("--wop-filetree-accent");
             item.style.removeProperty("--wop-filetree-text");
+            delete item.dataset.wopTreeSig;
         });
     }
 
@@ -409,6 +411,12 @@ export class FileTreeColoringModule {
             classes: string[];
         },
     ): void {
+        const sig = `${options.background}|${options.accent}|${options.text}|${options.classes.join(",")}`;
+        if (item.dataset.wopTreeSig === sig) {
+            return;
+        }
+        item.dataset.wopTreeSig = sig;
+
         item.classList.remove(
             "wop-filetree-folder",
             "wop-filetree-folder-root",

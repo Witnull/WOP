@@ -13,7 +13,6 @@ import {
     setIcon,
 } from "obsidian";
 import { AssistantDotModule, getElectronRemote } from "../assistantDot/assistantDot";
-import { VaultFolderSuggestModal } from "../../utils/vaultPickers";
 import type { InstaNoteSettings } from "./settings";
 
 interface InstaNotePluginApi {
@@ -27,19 +26,32 @@ interface InstaNotePluginApi {
     assistantDot?: AssistantDotModule;
 }
 
-interface OmnibarOption {
+interface SearchOption {
     kind: "file" | "create";
     file?: TFile;
     title: string;
     subtitle: string;
-    isSameFolder?: boolean;
     match?: SearchResult;
     createFolder?: string;
     createTitle?: string;
 }
 
 const MAX_SEARCH_RESULTS = 6;
-const MAX_SIBLING_RESULTS = 12;
+const NON_NOTE_FOLDER_NAMES = new Set([
+    "attachments",
+    "attachment",
+    "assets",
+    "asset",
+    "images",
+    "image",
+    "img",
+    "media",
+    "files",
+    "resources",
+    ".obsidian",
+    ".trash",
+    ".git",
+]);
 
 function folderPathOfFile(file: TFile | null | undefined): string {
     const parent = file?.parent;
@@ -49,18 +61,52 @@ function folderPathOfFile(file: TFile | null | undefined): string {
     return normalizePath(parent.path);
 }
 
-function shortFolderLabel(folderPath: string): string {
-    if (!folderPath) {
-        return "Root";
+/**
+ * Determines whether a folder is a "note-folder" (excludes non-note/asset folders like Attachments
+ * and folders that contain zero markdown notes anywhere inside them).
+ */
+function isNoteFolder(folder: TFolder): boolean {
+    const lower = folder.name.trim().toLowerCase();
+    if (!lower || lower.startsWith(".") || NON_NOTE_FOLDER_NAMES.has(lower)) {
+        return false;
     }
-    const parts = folderPath.split("/").filter(Boolean);
-    return parts[parts.length - 1] ?? "Root";
+
+    const stack: TFolder[] = [folder];
+    while (stack.length > 0) {
+        const current = stack.pop();
+        if (!current) {
+            continue;
+        }
+        for (const child of current.children) {
+            if (child instanceof TFile && child.extension.toLowerCase() === "md") {
+                return true;
+            }
+            if (child instanceof TFolder) {
+                const cLower = child.name.trim().toLowerCase();
+                if (!cLower.startsWith(".") && !NON_NOTE_FOLDER_NAMES.has(cLower)) {
+                    stack.push(child);
+                }
+            }
+        }
+    }
+    return false;
+}
+
+function findFolderNoteFor(folder: TFolder): TFile | null {
+    for (const child of folder.children) {
+        if (child instanceof TFile && child.extension.toLowerCase() === "md") {
+            if (child.basename === folder.name || child.basename.toLowerCase() === "index") {
+                return child;
+            }
+        }
+    }
+    return null;
 }
 
 export class InstaNoteModule {
     private readonly plugin: InstaNotePluginApi;
     private readonly trackedLeaves = new WeakSet<WorkspaceLeaf>();
-    private readonly folderSyncCallbacks = new Map<WorkspaceLeaf, (file: TFile) => void>();
+    private readonly breadcrumbSyncCallbacks = new Map<WorkspaceLeaf, (file: TFile) => void>();
 
     constructor(plugin: InstaNotePluginApi) {
         this.plugin = plugin;
@@ -85,12 +131,11 @@ export class InstaNoteModule {
                     if (this.plugin.settings.instaNote.restoreLastTab) {
                         this.rememberOpenedFile(file);
                     }
-                    this.folderSyncCallbacks.get(activeLeaf)?.(file);
+                    this.breadcrumbSyncCallbacks.get(activeLeaf)?.(file);
                 }
             }),
         );
 
-        // Keep saved tab & default page paths synced when Auto Folder Note converts/renames a note.
         this.plugin.registerEvent(
             this.plugin.app.vault.on("rename", (file, oldPath) => {
                 if (!(file instanceof TFile)) {
@@ -122,7 +167,7 @@ export class InstaNoteModule {
 
     destroy(): void {
         this.plugin.assistantDot?.unregisterMode("insta-note");
-        this.folderSyncCallbacks.clear();
+        this.breadcrumbSyncCallbacks.clear();
     }
 
     async openInstaNotePopout(): Promise<void> {
@@ -147,7 +192,7 @@ export class InstaNoteModule {
 
         window.setTimeout(() => {
             this.configurePopoutWindow(leaf);
-            this.mountOmnibar(leaf, initialFile, !initialFile);
+            this.mountNavigator(leaf, initialFile);
         }, 60);
     }
 
@@ -242,7 +287,7 @@ export class InstaNoteModule {
             }
 
             browserWin.on("close", () => {
-                this.folderSyncCallbacks.delete(leaf);
+                this.breadcrumbSyncCallbacks.delete(leaf);
                 let dirty = false;
                 if (this.plugin.settings.instaNote.rememberSize && !browserWin.isDestroyed()) {
                     const bounds = browserWin.getBounds();
@@ -265,77 +310,53 @@ export class InstaNoteModule {
         }
     }
 
-    private mountOmnibar(leaf: WorkspaceLeaf, initialFile: TFile | null, focusOmnibar: boolean): void {
+    /**
+     * Mounts the N-layer breadcrumb fast navigator + integrated layer browser page
+     * directly inside the Insta Note popout leaf.
+     */
+    private mountNavigator(leaf: WorkspaceLeaf, initialFile: TFile | null): void {
         const leafEl = this.getLeafContainer(leaf);
         if (!leafEl) {
             return;
         }
 
         leafEl.querySelector(".wop-instanote-bar")?.remove();
+        leafEl.querySelector(".wop-instanote-layer-page")?.remove();
 
         const doc = leafEl.ownerDocument;
-        let activeFolderPath = initialFile
+        let currentLayerPath = initialFile
             ? folderPathOfFile(initialFile)
             : this.plugin.settings.instaNote.defaultFolder;
+        let isLayerPageOpen = !initialFile;
 
+        // Top Bar: [N-Layer Breadcrumbs] [Quick Search] [Opacity + Pin]
         const barEl = doc.createElement("div");
         barEl.className = "wop-instanote-bar";
 
-        // 1. Active Folder Picker Chip (1-click switch target folder or create new folder)
-        const folderBtn = doc.createElement("button");
-        folderBtn.type = "button";
-        folderBtn.className = "wop-instanote-folder-chip";
-        const folderIcon = doc.createElement("span");
-        folderIcon.className = "wop-instanote-icon";
-        setIcon(folderIcon, "folder");
-        const folderLabelEl = doc.createElement("span");
-        folderLabelEl.className = "wop-instanote-folder-label";
-        folderBtn.appendChild(folderIcon);
-        folderBtn.appendChild(folderLabelEl);
+        const topRow = doc.createElement("div");
+        topRow.className = "wop-instanote-top-row";
 
-        const updateFolderChip = (nextFolder: string): void => {
-            activeFolderPath = nextFolder;
-            folderLabelEl.textContent = shortFolderLabel(nextFolder);
-            folderBtn.title = `Active folder: ${nextFolder || "(Vault root)"} — click to pick another folder`;
-        };
-        updateFolderChip(activeFolderPath);
+        const breadcrumbsEl = doc.createElement("div");
+        breadcrumbsEl.className = "wop-instanote-breadcrumbs";
 
-        this.folderSyncCallbacks.set(leaf, (openedFile) => {
-            updateFolderChip(folderPathOfFile(openedFile));
-        });
+        const controlsEl = doc.createElement("div");
+        controlsEl.className = "wop-instanote-controls";
 
-        // 2. Quick New Note in Active Folder button (1-click)
-        const newNoteBtn = doc.createElement("button");
-        newNoteBtn.type = "button";
-        newNoteBtn.className = "clickable-icon wop-instanote-new-btn";
-        newNoteBtn.title = "New note in current folder";
-        setIcon(newNoteBtn, "file-plus-2");
-
-        // 3. Same-Folder Sibling Notes button (1-click fast switcher)
-        const siblingsBtn = doc.createElement("button");
-        siblingsBtn.type = "button";
-        siblingsBtn.className = "clickable-icon wop-instanote-siblings-btn";
-        siblingsBtn.title = "View notes in current folder";
-        setIcon(siblingsBtn, "files");
-
-        // 4. Clean Omnibar Search Input
+        // Quick Search toggle/input
         const searchWrap = doc.createElement("div");
         searchWrap.className = "wop-instanote-search-wrap";
 
         const inputEl = doc.createElement("input");
         inputEl.className = "wop-instanote-input";
         inputEl.type = "text";
-        inputEl.placeholder = "Search or Folder/Note (Shift+Enter to create)...";
+        inputEl.placeholder = "Quick search...";
         searchWrap.appendChild(inputEl);
 
         const resultsEl = doc.createElement("div");
         resultsEl.className = "wop-instanote-results";
         searchWrap.appendChild(resultsEl);
 
-        // 5. Right Controls: Transparency Slider + Always-on-Top Pin
-        const controlsEl = doc.createElement("div");
-        controlsEl.className = "wop-instanote-controls";
-
+        // Opacity slider
         const opacityWrap = doc.createElement("label");
         opacityWrap.className = "wop-instanote-opacity-wrap";
         opacityWrap.title = "Window transparency";
@@ -385,179 +406,309 @@ export class InstaNoteModule {
             void this.plugin.saveSettings();
         });
 
+        controlsEl.appendChild(searchWrap);
         controlsEl.appendChild(opacityWrap);
         controlsEl.appendChild(pinBtn);
 
-        barEl.appendChild(folderBtn);
-        barEl.appendChild(newNoteBtn);
-        barEl.appendChild(siblingsBtn);
-        barEl.appendChild(searchWrap);
-        barEl.appendChild(controlsEl);
+        topRow.appendChild(breadcrumbsEl);
+        topRow.appendChild(controlsEl);
+        barEl.appendChild(topRow);
+
+        // Layer Browser Page (replaces editor area while browsing any folder layer)
+        const layerPageEl = doc.createElement("div");
+        layerPageEl.className = "wop-instanote-layer-page";
 
         leafEl.insertBefore(barEl, leafEl.firstChild);
+        leafEl.appendChild(layerPageEl);
 
-        let currentOptions: OmnibarOption[] = [];
-        let selectedIndex = 0;
-
-        const hideResults = (): void => {
-            resultsEl.empty();
-            resultsEl.classList.remove("is-open");
-            currentOptions = [];
-            selectedIndex = 0;
+        const closeLayerPage = (): void => {
+            isLayerPageOpen = false;
+            layerPageEl.classList.remove("is-open");
         };
 
-        const openSelectedFile = async (file: TFile): Promise<void> => {
-            hideResults();
-            inputEl.value = "";
-            updateFolderChip(folderPathOfFile(file));
+        const openNoteInLeaf = async (file: TFile): Promise<void> => {
+            closeLayerPage();
+            currentLayerPath = folderPathOfFile(file);
+            renderBreadcrumbs();
             await leaf.openFile(file, { active: true });
             if (this.plugin.settings.instaNote.restoreLastTab) {
                 this.rememberOpenedFile(file);
             }
         };
 
-        const parseCreateTarget = (rawQuery: string): { folder: string; title?: string } => {
-            const cleaned = rawQuery.trim().replace(/\\/g, "/");
-            if (!cleaned) {
-                return { folder: activeFolderPath };
+        const getFolderObject = (folderPath: string): TFolder => {
+            if (!folderPath) {
+                return this.plugin.app.vault.getRoot();
             }
-            if (cleaned.includes("/")) {
-                const idx = cleaned.lastIndexOf("/");
-                const folderPart = normalizePath(cleaned.slice(0, idx).replace(/^\/+|\/+$/g, ""));
-                const titlePart = cleaned.slice(idx + 1).trim();
-                return {
-                    folder: folderPart === "/" ? "" : folderPart,
-                    title: titlePart || undefined,
-                };
-            }
-            return { folder: activeFolderPath, title: cleaned };
+            const found = this.plugin.app.vault.getAbstractFileByPath(folderPath);
+            return found instanceof TFolder ? found : this.plugin.app.vault.getRoot();
         };
 
-        const renderOptionList = (options: OmnibarOption[], sectionHeader?: string): void => {
-            resultsEl.empty();
-            currentOptions = options;
-            selectedIndex = 0;
+        const openLayerPage = (layerPath: string): void => {
+            currentLayerPath = layerPath;
+            isLayerPageOpen = true;
+            renderBreadcrumbs();
+            renderLayerPage(layerPath);
+            layerPageEl.classList.add("is-open");
+        };
 
-            if (sectionHeader) {
-                resultsEl.createDiv({ cls: "wop-instanote-section-label", text: sectionHeader });
+        const renderBreadcrumbs = (): void => {
+            breadcrumbsEl.empty();
+
+            const segments = currentLayerPath ? currentLayerPath.split("/").filter(Boolean) : [];
+            const layers: Array<{ label: string; path: string }> = [{ label: "Vault", path: "" }];
+            let accum = "";
+            for (const seg of segments) {
+                accum = accum ? `${accum}/${seg}` : seg;
+                layers.push({ label: seg, path: accum });
             }
 
-            if (options.length === 0) {
-                resultsEl.createDiv({
-                    cls: "wop-instanote-empty-row",
-                    text: `No notes in ${shortFolderLabel(activeFolderPath)} yet. Press Enter to create one.`,
+            layers.forEach((layer, idx) => {
+                if (idx > 0) {
+                    const sep = doc.createElement("span");
+                    sep.className = "wop-instanote-crumb-sep";
+                    sep.textContent = "›";
+                    breadcrumbsEl.appendChild(sep);
+                }
+
+                const btn = doc.createElement("button");
+                btn.type = "button";
+                btn.className =
+                    isLayerPageOpen && layer.path === currentLayerPath
+                        ? "wop-instanote-crumb is-active"
+                        : "wop-instanote-crumb";
+                btn.textContent = layer.label;
+                btn.title = `Browse layer: ${layer.path || "(Vault root)"}`;
+                btn.addEventListener("click", () => {
+                    if (isLayerPageOpen && layer.path === currentLayerPath && leaf.view instanceof MarkdownView) {
+                        closeLayerPage();
+                        renderBreadcrumbs();
+                        return;
+                    }
+                    openLayerPage(layer.path);
                 });
-                resultsEl.classList.add("is-open");
-                return;
+                breadcrumbsEl.appendChild(btn);
+            });
+
+            // 1-click "+" right at the end of the breadcrumb trail to create a note in the current layer
+            const quickAddBtn = doc.createElement("button");
+            quickAddBtn.type = "button";
+            quickAddBtn.className = "clickable-icon wop-instanote-crumb-add";
+            quickAddBtn.title = `Create new note in ${currentLayerPath || "Vault root"}`;
+            setIcon(quickAddBtn, "plus");
+            quickAddBtn.addEventListener("click", () => {
+                void this.createAndOpenNote(leaf, currentLayerPath).then((created) => {
+                    if (created) {
+                        closeLayerPage();
+                        currentLayerPath = folderPathOfFile(created);
+                        renderBreadcrumbs();
+                    }
+                });
+            });
+            breadcrumbsEl.appendChild(quickAddBtn);
+        };
+
+        const renderLayerPage = (layerPath: string): void => {
+            layerPageEl.empty();
+            const folder = getFolderObject(layerPath);
+
+            // Header: current layer title + inline "Create new note at this layer" bar + Back to note button
+            const headerEl = layerPageEl.createDiv({ cls: "wop-instanote-layer-header" });
+            const titleEl = headerEl.createDiv({ cls: "wop-instanote-layer-title" });
+            titleEl.setText(layerPath || "Vault root");
+
+            if (leaf.view instanceof MarkdownView && leaf.view.file) {
+                const backBtn = headerEl.createEl("button", {
+                    cls: "wop-instanote-layer-back",
+                    text: "Back to note",
+                });
+                backBtn.addEventListener("click", () => {
+                    closeLayerPage();
+                    renderBreadcrumbs();
+                });
             }
 
-            const activeFilePath = leaf.view instanceof MarkdownView ? leaf.view.file?.path : undefined;
+            // Inline create bar so user can stop at ANY layer and create a new note or folder immediately
+            const createRow = layerPageEl.createDiv({ cls: "wop-instanote-layer-create" });
+            const newTitleInput = createRow.createEl("input", {
+                cls: "wop-instanote-layer-create-input",
+                type: "text",
+                placeholder: `New note title in ${layerPath || "Vault root"} (or leave blank for timestamp)...`,
+            });
+            const createNoteBtn = createRow.createEl("button", {
+                cls: "mod-cta wop-instanote-layer-create-btn",
+                text: "+ New note",
+            });
+            const createFolderBtn = createRow.createEl("button", {
+                cls: "wop-instanote-layer-folder-btn",
+                text: "+ Folder",
+            });
 
-            options.forEach((opt, idx) => {
-                const row = resultsEl.createDiv({
-                    cls:
-                        idx === selectedIndex
-                            ? "wop-instanote-result-item is-selected"
-                            : "wop-instanote-result-item",
+            const doCreateNoteHere = (): void => {
+                const title = newTitleInput.value.trim() || undefined;
+                void this.createAndOpenNote(leaf, layerPath, title).then((created) => {
+                    if (created) {
+                        closeLayerPage();
+                        currentLayerPath = folderPathOfFile(created);
+                        renderBreadcrumbs();
+                    }
                 });
+            };
 
-                if (opt.kind === "create") {
-                    row.addClass("is-create");
-                    row.createDiv({ cls: "wop-instanote-result-title", text: opt.title });
-                    row.createDiv({ cls: "wop-instanote-result-path", text: opt.subtitle });
-                    row.addEventListener("mousedown", (evt) => {
-                        evt.preventDefault();
-                        void this.createAndOpenNote(leaf, opt.createFolder ?? activeFolderPath, opt.createTitle).then(
-                            (created) => {
-                                hideResults();
-                                inputEl.value = "";
-                                if (created) {
-                                    updateFolderChip(folderPathOfFile(created));
-                                }
-                            },
-                        );
-                    });
+            createNoteBtn.addEventListener("click", doCreateNoteHere);
+            newTitleInput.addEventListener("keydown", (evt) => {
+                if (evt.key === "Enter") {
+                    evt.preventDefault();
+                    doCreateNoteHere();
+                } else if (evt.key === "Escape") {
+                    closeLayerPage();
+                    renderBreadcrumbs();
+                }
+            });
+
+            createFolderBtn.addEventListener("click", () => {
+                const rawName = newTitleInput.value.trim();
+                if (!rawName) {
+                    new Notice("Type a folder name in the input box first.");
+                    newTitleInput.focus();
                     return;
                 }
-
-                const titleWrap = row.createDiv({ cls: "wop-instanote-result-title-wrap" });
-                const titleEl = titleWrap.createSpan({ cls: "wop-instanote-result-title" });
-                if (opt.match) {
-                    renderMatches(titleEl, opt.title, opt.match.matches);
-                } else {
-                    titleEl.setText(opt.title);
-                }
-                if (opt.file && opt.file.path === activeFilePath) {
-                    titleWrap.createSpan({ cls: "wop-instanote-badge is-current", text: "Open" });
-                } else if (opt.isSameFolder) {
-                    titleWrap.createSpan({ cls: "wop-instanote-badge", text: "Here" });
-                }
-
-                if (opt.subtitle) {
-                    row.createDiv({ cls: "wop-instanote-result-path", text: opt.subtitle });
-                }
-
-                row.addEventListener("mousedown", (evt) => {
-                    evt.preventDefault();
-                    if (opt.file) {
-                        void openSelectedFile(opt.file);
+                const safeFolder = rawName.replace(/[\\/:*?"<>|]+/g, "-").trim();
+                const nextPath = layerPath ? normalizePath(`${layerPath}/${safeFolder}`) : normalizePath(safeFolder);
+                void this.ensureFolderPath(nextPath).then((ok) => {
+                    if (ok) {
+                        newTitleInput.value = "";
+                        openLayerPage(nextPath);
                     }
                 });
             });
 
-            resultsEl.classList.add("is-open");
+            // Collect note-folders (excluding non-note folders like Attachments) & direct notes
+            const noteFolders: TFolder[] = [];
+            const directNotes: TFile[] = [];
+
+            for (const child of folder.children) {
+                if (child instanceof TFolder) {
+                    if (isNoteFolder(child)) {
+                        noteFolders.push(child);
+                    }
+                } else if (child instanceof TFile && child.extension.toLowerCase() === "md") {
+                    directNotes.push(child);
+                }
+            }
+
+            noteFolders.sort((a, b) => a.name.localeCompare(b.name));
+            directNotes.sort((a, b) => b.stat.mtime - a.stat.mtime);
+
+            const bodyEl = layerPageEl.createDiv({ cls: "wop-instanote-layer-body" });
+
+            if (noteFolders.length > 0) {
+                bodyEl.createDiv({
+                    cls: "wop-instanote-layer-section",
+                    text: `Folders (${noteFolders.length})`,
+                });
+                const folderGrid = bodyEl.createDiv({ cls: "wop-instanote-layer-list" });
+                for (const sub of noteFolders) {
+                    const row = folderGrid.createDiv({ cls: "wop-instanote-layer-item is-folder" });
+                    const left = row.createDiv({ cls: "wop-instanote-layer-item-main" });
+                    const iconEl = left.createSpan({ cls: "wop-instanote-icon" });
+                    setIcon(iconEl, "folder");
+                    left.createSpan({ cls: "wop-instanote-layer-item-name", text: sub.name });
+
+                    const right = row.createDiv({ cls: "wop-instanote-layer-item-actions" });
+                    const folderNote = findFolderNoteFor(sub);
+                    if (folderNote) {
+                        const openNoteBtn = right.createEl("button", {
+                            cls: "clickable-icon",
+                            title: `Open folder note '${folderNote.basename}'`,
+                        });
+                        setIcon(openNoteBtn, "file-text");
+                        openNoteBtn.addEventListener("click", (evt) => {
+                            evt.stopPropagation();
+                            void openNoteInLeaf(folderNote);
+                        });
+                    }
+
+                    const drillIcon = right.createSpan({ cls: "wop-instanote-icon" });
+                    setIcon(drillIcon, "chevron-right");
+
+                    row.addEventListener("click", () => {
+                        openLayerPage(normalizePath(sub.path));
+                    });
+                }
+            }
+
+            if (directNotes.length > 0) {
+                bodyEl.createDiv({
+                    cls: "wop-instanote-layer-section",
+                    text: `Notes (${directNotes.length})`,
+                });
+                const noteList = bodyEl.createDiv({ cls: "wop-instanote-layer-list" });
+                const activeFilePath = leaf.view instanceof MarkdownView ? leaf.view.file?.path : undefined;
+
+                for (const note of directNotes) {
+                    const row = noteList.createDiv({
+                        cls:
+                            note.path === activeFilePath
+                                ? "wop-instanote-layer-item is-note is-current"
+                                : "wop-instanote-layer-item is-note",
+                    });
+                    const left = row.createDiv({ cls: "wop-instanote-layer-item-main" });
+                    const iconEl = left.createSpan({ cls: "wop-instanote-icon" });
+                    setIcon(iconEl, "file-text");
+                    left.createSpan({ cls: "wop-instanote-layer-item-name", text: note.basename });
+
+                    row.createSpan({
+                        cls: "wop-instanote-layer-item-meta",
+                        text: moment(note.stat.mtime).fromNow(),
+                    });
+
+                    row.addEventListener("click", () => {
+                        void openNoteInLeaf(note);
+                    });
+                }
+            }
+
+            if (noteFolders.length === 0 && directNotes.length === 0) {
+                bodyEl.createDiv({
+                    cls: "wop-instanote-empty-row",
+                    text: "No notes or note-folders in this layer yet. Create one above.",
+                });
+            }
         };
 
-        const showSameFolderNotes = (): void => {
-            const siblings = this.plugin.app.vault
-                .getMarkdownFiles()
-                .filter((f) => folderPathOfFile(f) === activeFolderPath)
-                .sort((a, b) => b.stat.mtime - a.stat.mtime)
-                .slice(0, MAX_SIBLING_RESULTS);
+        // Quick Search dropdown behavior
+        let searchOptions: SearchOption[] = [];
+        let selectedIndex = 0;
 
-            const options: OmnibarOption[] = siblings.map((file) => ({
-                kind: "file",
-                file,
-                title: file.basename,
-                subtitle: moment(file.stat.mtime).fromNow(),
-            }));
-
-            options.push({
-                kind: "create",
-                title: `+ New note in ${shortFolderLabel(activeFolderPath)}`,
-                subtitle: activeFolderPath || "(Vault root)",
-                createFolder: activeFolderPath,
-            });
-
-            renderOptionList(
-                options,
-                `Notes in ${activeFolderPath || "(Vault root)"} (${siblings.length})`,
-            );
+        const hideSearchResults = (): void => {
+            resultsEl.empty();
+            resultsEl.classList.remove("is-open");
+            searchOptions = [];
+            selectedIndex = 0;
         };
 
         const renderSearchResults = (): void => {
             const query = inputEl.value.trim();
+            resultsEl.empty();
             if (!query) {
-                showSameFolderNotes();
+                hideSearchResults();
                 return;
             }
 
             const fuzzy = prepareFuzzySearch(query);
-            const files = this.plugin.app.vault.getMarkdownFiles();
             const scored: Array<{ file: TFile; result: SearchResult; sameFolder: boolean }> = [];
-
-            for (const file of files) {
+            for (const file of this.plugin.app.vault.getMarkdownFiles()) {
                 const match = fuzzy(file.basename) ?? fuzzy(file.path);
                 if (match) {
                     scored.push({
                         file,
                         result: match,
-                        sameFolder: folderPathOfFile(file) === activeFolderPath,
+                        sameFolder: folderPathOfFile(file) === currentLayerPath,
                     });
                 }
             }
 
-            // Boost notes in the current folder so local navigation is effortless.
             scored.sort((a, b) => {
                 if (a.sameFolder !== b.sameFolder) {
                     return a.sameFolder ? -1 : 1;
@@ -565,132 +716,120 @@ export class InstaNoteModule {
                 return b.result.score - a.result.score;
             });
 
-            const options: OmnibarOption[] = scored.slice(0, MAX_SEARCH_RESULTS).map((entry) => ({
+            searchOptions = scored.slice(0, MAX_SEARCH_RESULTS).map((entry) => ({
                 kind: "file",
                 file: entry.file,
                 title: entry.file.basename,
-                subtitle: entry.sameFolder ? "" : shortFolderLabel(folderPathOfFile(entry.file)),
-                isSameFolder: entry.sameFolder,
+                subtitle: folderPathOfFile(entry.file) || "Root",
                 match: entry.result,
             }));
 
-            const target = parseCreateTarget(query);
-            options.push({
+            searchOptions.push({
                 kind: "create",
-                title: `+ Create "${target.title || "Untitled"}"`,
-                subtitle: `in ${target.folder || "(Vault root)"}`,
-                createFolder: target.folder,
-                createTitle: target.title,
+                title: `+ Create "${query}"`,
+                subtitle: `in ${currentLayerPath || "Vault root"}`,
+                createFolder: currentLayerPath,
+                createTitle: query,
             });
+            selectedIndex = 0;
 
-            renderOptionList(options);
-        };
-
-        const highlightSelectedRow = (): void => {
-            const rows = resultsEl.querySelectorAll(".wop-instanote-result-item");
-            rows.forEach((row, idx) => {
-                row.classList.toggle("is-selected", idx === selectedIndex);
-            });
-        };
-
-        folderBtn.addEventListener("click", () => {
-            new VaultFolderSuggestModal(this.plugin.app, (chosenFolder) => {
-                updateFolderChip(chosenFolder);
-                showSameFolderNotes();
-                inputEl.focus();
-            }).open();
-        });
-
-        newNoteBtn.addEventListener("click", () => {
-            hideResults();
-            void this.createAndOpenNote(leaf, activeFolderPath).then((created) => {
-                if (created) {
-                    updateFolderChip(folderPathOfFile(created));
+            searchOptions.forEach((opt, idx) => {
+                const row = resultsEl.createDiv({
+                    cls:
+                        idx === selectedIndex
+                            ? "wop-instanote-result-item is-selected"
+                            : "wop-instanote-result-item",
+                });
+                if (opt.kind === "create") {
+                    row.addClass("is-create");
                 }
+                const titleEl = row.createDiv({ cls: "wop-instanote-result-title" });
+                if (opt.match) {
+                    renderMatches(titleEl, opt.title, opt.match.matches);
+                } else {
+                    titleEl.setText(opt.title);
+                }
+                row.createDiv({ cls: "wop-instanote-result-path", text: opt.subtitle });
+
+                row.addEventListener("mousedown", (evt) => {
+                    evt.preventDefault();
+                    hideSearchResults();
+                    inputEl.value = "";
+                    if (opt.kind === "file" && opt.file) {
+                        void openNoteInLeaf(opt.file);
+                    } else {
+                        void this.createAndOpenNote(leaf, opt.createFolder ?? currentLayerPath, opt.createTitle).then(
+                            (created) => {
+                                if (created) {
+                                    closeLayerPage();
+                                    currentLayerPath = folderPathOfFile(created);
+                                    renderBreadcrumbs();
+                                }
+                            },
+                        );
+                    }
+                });
             });
-        });
 
-        siblingsBtn.addEventListener("click", () => {
-            if (resultsEl.classList.contains("is-open") && !inputEl.value.trim()) {
-                hideResults();
-                return;
-            }
-            inputEl.value = "";
-            inputEl.focus();
-            showSameFolderNotes();
-        });
-
-        inputEl.addEventListener("focus", () => {
-            if (!inputEl.value.trim()) {
-                showSameFolderNotes();
-            } else {
-                renderSearchResults();
-            }
-        });
+            resultsEl.classList.add("is-open");
+        };
 
         inputEl.addEventListener("input", renderSearchResults);
-
         inputEl.addEventListener("keydown", (evt) => {
-            if (evt.key === "ArrowDown" && currentOptions.length > 0) {
+            if (evt.key === "ArrowDown" && searchOptions.length > 0) {
                 evt.preventDefault();
-                selectedIndex = (selectedIndex + 1) % currentOptions.length;
-                highlightSelectedRow();
+                selectedIndex = (selectedIndex + 1) % searchOptions.length;
+                resultsEl.querySelectorAll(".wop-instanote-result-item").forEach((r, i) => {
+                    r.classList.toggle("is-selected", i === selectedIndex);
+                });
                 return;
             }
-            if (evt.key === "ArrowUp" && currentOptions.length > 0) {
+            if (evt.key === "ArrowUp" && searchOptions.length > 0) {
                 evt.preventDefault();
-                selectedIndex = (selectedIndex - 1 + currentOptions.length) % currentOptions.length;
-                highlightSelectedRow();
+                selectedIndex = (selectedIndex - 1 + searchOptions.length) % searchOptions.length;
+                resultsEl.querySelectorAll(".wop-instanote-result-item").forEach((r, i) => {
+                    r.classList.toggle("is-selected", i === selectedIndex);
+                });
                 return;
             }
             if (evt.key === "Escape") {
-                hideResults();
+                hideSearchResults();
                 inputEl.blur();
                 return;
             }
             if (evt.key === "Enter") {
                 evt.preventDefault();
+                const chosen = searchOptions[selectedIndex];
                 const query = inputEl.value.trim();
-
-                // Shift+Enter or empty input always creates a new note in the target/current folder.
-                if (evt.shiftKey || !query) {
-                    const target = parseCreateTarget(query);
-                    hideResults();
-                    inputEl.value = "";
-                    void this.createAndOpenNote(leaf, target.folder, target.title).then((created) => {
+                hideSearchResults();
+                inputEl.value = "";
+                if (!evt.shiftKey && chosen?.kind === "file" && chosen.file) {
+                    void openNoteInLeaf(chosen.file);
+                } else {
+                    void this.createAndOpenNote(leaf, currentLayerPath, query || undefined).then((created) => {
                         if (created) {
-                            updateFolderChip(folderPathOfFile(created));
+                            closeLayerPage();
+                            currentLayerPath = folderPathOfFile(created);
+                            renderBreadcrumbs();
                         }
                     });
-                    return;
                 }
+            }
+        });
+        inputEl.addEventListener("blur", () => {
+            window.setTimeout(hideSearchResults, 140);
+        });
 
-                const chosen = currentOptions[selectedIndex];
-                if (chosen?.kind === "file" && chosen.file) {
-                    void openSelectedFile(chosen.file);
-                    return;
-                }
-
-                const target =
-                    chosen?.kind === "create"
-                        ? { folder: chosen.createFolder ?? activeFolderPath, title: chosen.createTitle }
-                        : parseCreateTarget(query);
-                hideResults();
-                inputEl.value = "";
-                void this.createAndOpenNote(leaf, target.folder, target.title).then((created) => {
-                    if (created) {
-                        updateFolderChip(folderPathOfFile(created));
-                    }
-                });
+        this.breadcrumbSyncCallbacks.set(leaf, (openedFile) => {
+            if (!isLayerPageOpen) {
+                currentLayerPath = folderPathOfFile(openedFile);
+                renderBreadcrumbs();
             }
         });
 
-        inputEl.addEventListener("blur", () => {
-            window.setTimeout(hideResults, 140);
-        });
-
-        if (focusOmnibar) {
-            inputEl.focus();
+        renderBreadcrumbs();
+        if (isLayerPageOpen) {
+            openLayerPage(currentLayerPath);
         }
     }
 

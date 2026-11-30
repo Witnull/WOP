@@ -773,3 +773,196 @@
     color: var(--text-muted);
     text-align: center;
 }
+
+
+/* ===== Insta Note N-Layer Breadcrumbs & Layer Browser Page ===== */
+.wop-instanote-top-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    flex-wrap: wrap;
+}
+
+.wop-instanote-breadcrumbs {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+}
+
+.wop-instanote-crumb {
+    padding: 3px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--background-modifier-border);
+    background: var(--background-primary);
+    color: var(--text-normal);
+    font-size: var(--font-ui-smaller);
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+.wop-instanote-crumb:hover {
+    border-color: var(--interactive-accent);
+    background: var(--background-modifier-hover);
+}
+
+.wop-instanote-crumb.is-active {
+    background: var(--interactive-accent);
+    color: var(--text-on-accent);
+    border-color: var(--interactive-accent);
+}
+
+.wop-instanote-crumb-sep {
+    color: var(--text-faint);
+    font-size: 12px;
+    user-select: none;
+}
+
+.wop-instanote-crumb-add {
+    padding: 2px 5px;
+    margin-left: 2px;
+}
+
+.wop-instanote-bar .wop-instanote-search-wrap {
+    flex: 0 1 150px;
+}
+
+.wop-instanote-layer-page {
+    display: none;
+    position: absolute;
+    inset: 42px 0 0 0;
+    z-index: 18;
+    background: var(--background-primary);
+    flex-direction: column;
+    overflow: hidden;
+}
+
+.wop-instanote-layer-page.is-open {
+    display: flex;
+}
+
+.wop-instanote-layer-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 14px 8px;
+    border-bottom: 1px solid var(--background-modifier-border);
+}
+
+.wop-instanote-layer-title {
+    font-weight: 600;
+    font-size: var(--font-ui-medium);
+}
+
+.wop-instanote-layer-back {
+    font-size: var(--font-ui-smaller);
+    padding: 3px 9px;
+    cursor: pointer;
+}
+
+.wop-instanote-layer-create {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--background-modifier-border);
+    background: var(--background-secondary);
+}
+
+.wop-instanote-layer-create-input {
+    flex: 1;
+    min-width: 0;
+    padding: 5px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--background-modifier-border);
+    background: var(--background-primary);
+    color: var(--text-normal);
+    font-size: var(--font-ui-small);
+}
+
+.wop-instanote-layer-create-btn,
+.wop-instanote-layer-folder-btn {
+    padding: 5px 10px;
+    font-size: var(--font-ui-smaller);
+    white-space: nowrap;
+    cursor: pointer;
+}
+
+.wop-instanote-layer-body {
+    flex: 1;
+    overflow-y: auto;
+    padding: 10px 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.wop-instanote-layer-section {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-muted);
+}
+
+.wop-instanote-layer-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.wop-instanote-layer-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 10px;
+    border-radius: 7px;
+    border: 1px solid var(--background-modifier-border);
+    background: var(--background-secondary);
+    cursor: pointer;
+}
+
+.wop-instanote-layer-item:hover {
+    border-color: var(--interactive-accent);
+    background: var(--background-modifier-hover);
+}
+
+.wop-instanote-layer-item.is-current {
+    border-color: var(--interactive-accent);
+    background: color-mix(in srgb, var(--interactive-accent) 14%, var(--background-secondary));
+}
+
+.wop-instanote-layer-item-main {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+}
+
+.wop-instanote-layer-item-name {
+    font-size: var(--font-ui-small);
+    font-weight: 500;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.wop-instanote-layer-item-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    color: var(--text-muted);
+}
+
+.wop-instanote-layer-item-meta {
+    font-size: 11px;
+    color: var(--text-muted);
+    white-space: nowrap;
+}

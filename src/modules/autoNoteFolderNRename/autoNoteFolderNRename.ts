@@ -170,9 +170,9 @@ export class AutoNoteFolderNRenameModule {
     }
 
     refreshExplorerDecorations(): void {
-        this.clearExplorerDecorations();
         const cfg = this.plugin.settings.autoFolderNoteAndRename;
         if (!cfg.enabled) {
+            this.clearExplorerDecorations();
             return;
         }
 
@@ -182,38 +182,42 @@ export class AutoNoteFolderNRenameModule {
 
         const hiddenNotePaths = new Set<string>();
 
+        // Diff-toggle classes in place instead of clearing all first (prevents dropdown flicker).
         folderTitleEls.forEach((folderEl) => {
             const folderPath = folderEl.getAttribute("data-path")?.trim();
-            if (!folderPath || folderPath === "/") {
-                return;
+            let hasNote = false;
+            if (folderPath && folderPath !== "/") {
+                const folder = this.plugin.app.vault.getAbstractFileByPath(folderPath);
+                if (folder instanceof TFolder) {
+                    const note = this.getFolderNote(folder);
+                    if (note) {
+                        hasNote = true;
+                        if (cfg.hideFolderNotesInExplorer) {
+                            hiddenNotePaths.add(note.path);
+                        }
+                    }
+                }
             }
-            const folder = this.plugin.app.vault.getAbstractFileByPath(folderPath);
-            if (!(folder instanceof TFolder)) {
-                return;
-            }
-            const note = this.getFolderNote(folder);
-            if (!note) {
-                return;
-            }
-            if (cfg.underlineFolderWithNote) {
-                folderEl.addClass("wop-has-folder-note");
-            }
-            if (cfg.hideFolderNotesInExplorer) {
-                hiddenNotePaths.add(note.path);
+            const shouldUnderline = hasNote && cfg.underlineFolderWithNote;
+            if (folderEl.classList.contains("wop-has-folder-note") !== shouldUnderline) {
+                folderEl.classList.toggle("wop-has-folder-note", shouldUnderline);
             }
         });
 
-        if (cfg.hideFolderNotesInExplorer && hiddenNotePaths.size > 0) {
-            const fileTitleEls = document.querySelectorAll<HTMLElement>(
-                `${FILE_EXPLORER_CONTAINER_SELECTOR} .nav-file-title[data-path]`,
-            );
-            fileTitleEls.forEach((fileTitleEl) => {
-                const path = fileTitleEl.getAttribute("data-path")?.trim();
-                if (path && hiddenNotePaths.has(path)) {
-                    fileTitleEl.closest(".nav-file")?.addClass("wop-hidden-folder-note");
-                }
-            });
-        }
+        const fileTitleEls = document.querySelectorAll<HTMLElement>(
+            `${FILE_EXPLORER_CONTAINER_SELECTOR} .nav-file-title[data-path]`,
+        );
+        fileTitleEls.forEach((fileTitleEl) => {
+            const navFile = fileTitleEl.closest<HTMLElement>(".nav-file");
+            if (!navFile) {
+                return;
+            }
+            const path = fileTitleEl.getAttribute("data-path")?.trim();
+            const shouldHide = Boolean(cfg.hideFolderNotesInExplorer && path && hiddenNotePaths.has(path));
+            if (navFile.classList.contains("wop-hidden-folder-note") !== shouldHide) {
+                navFile.classList.toggle("wop-hidden-folder-note", shouldHide);
+            }
+        });
     }
 
     private startExplorerObserver(): void {
@@ -329,8 +333,11 @@ export class AutoNoteFolderNRenameModule {
         }
 
         if (!isModClick && cfg.openOnFolderClick && existingNote) {
-            // Open folder note in active leaf without blocking normal folder toggle unless needed.
-            void this.openFolderNote(existingNote, false);
+            // Only open note when clicking the folder name text so arrow/row clicks cleanly toggle expand/collapse.
+            if (target.closest(".nav-folder-title-content")) {
+                evt.stopPropagation();
+                void this.openFolderNote(existingNote, false);
+            }
         }
     }
 
