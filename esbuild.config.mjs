@@ -13,7 +13,7 @@ if you want to view the source, please visit the github repository of this plugi
 
 const prod = (process.argv[2] === "production");
 
-const buildDir = process.env.WOP_BUILD_DIR || ".";
+const buildDir = process.env.WOP_BUILD_DIR || "./build";
 const assetsToCopy = ["manifest.json", "styles.css"];
 
 async function copyAssets() {
