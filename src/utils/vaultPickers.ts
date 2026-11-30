@@ -1,4 +1,16 @@
-import { App, FuzzySuggestModal, Notice, Setting, TFile, TFolder, normalizePath } from "obsidian";
+import {
+    App,
+    FuzzySuggestModal,
+    Notice,
+    SearchResult,
+    Setting,
+    SuggestModal,
+    TFile,
+    TFolder,
+    normalizePath,
+    prepareFuzzySearch,
+    renderMatches,
+} from "obsidian";
 import { getElectronRemote } from "../modules/assistantDot/assistantDot";
 
 interface ElectronDialogLike {
@@ -9,17 +21,53 @@ interface ElectronDialogLike {
     }) => Promise<{ canceled: boolean; filePaths: string[] }>;
 }
 
+interface FolderOption {
+    path: string;
+    isCreate: boolean;
+    match?: SearchResult;
+}
+
+function sanitizeNewFolderPath(raw: string): string {
+    const cleaned = raw
+        .trim()
+        .replace(/\\/g, "/")
+        .replace(/[:*?"<>|]+/g, "")
+        .replace(/^\/+|\/+$/g, "");
+    return cleaned ? normalizePath(cleaned) : "";
+}
+
+async function ensureFolderCreated(app: App, folderPath: string): Promise<boolean> {
+    if (!folderPath) {
+        return true;
+    }
+
+    const segments = folderPath.split("/").filter(Boolean);
+    let current = "";
+    for (const seg of segments) {
+        current = current ? `${current}/${seg}` : seg;
+        const existing = app.vault.getAbstractFileByPath(current);
+        if (!existing) {
+            await app.vault.createFolder(current);
+        } else if (!(existing instanceof TFolder)) {
+            new Notice(`Cannot create folder '${folderPath}' because '${current}' is a file.`);
+            return false;
+        }
+    }
+    return true;
+}
+
 /**
- * Native Obsidian FuzzySuggestModal for selecting an existing vault folder (or vault root).
+ * Native Obsidian SuggestModal for selecting an existing vault folder (or creating a new one inline).
  */
-export class VaultFolderSuggestModal extends FuzzySuggestModal<string> {
+export class VaultFolderSuggestModal extends SuggestModal<FolderOption> {
     private readonly folderPaths: string[];
+    private readonly folderSet: Set<string>;
     private readonly onChoose: (folderPath: string) => void;
 
     constructor(app: App, onChoose: (folderPath: string) => void) {
         super(app);
         this.onChoose = onChoose;
-        this.setPlaceholder("Select a vault folder...");
+        this.setPlaceholder("Select a vault folder or type a new path to create...");
 
         const folders = app.vault
             .getAllLoadedFiles()
@@ -28,18 +76,75 @@ export class VaultFolderSuggestModal extends FuzzySuggestModal<string> {
             .sort((a, b) => a.localeCompare(b));
 
         this.folderPaths = Array.from(new Set(["", ...folders]));
+        this.folderSet = new Set(this.folderPaths.map((p) => p.toLowerCase()));
     }
 
-    getItems(): string[] {
-        return this.folderPaths;
+    getSuggestions(query: string): FolderOption[] {
+        const trimmed = query.trim();
+        if (!trimmed) {
+            return this.folderPaths.map((path) => ({ path, isCreate: false }));
+        }
+
+        const fuzzy = prepareFuzzySearch(trimmed);
+        const matches: FolderOption[] = [];
+
+        for (const path of this.folderPaths) {
+            const label = path === "" ? "(Vault root)" : path;
+            const match = fuzzy(label);
+            if (match) {
+                matches.push({ path, isCreate: false, match });
+            }
+        }
+
+        matches.sort((a, b) => (b.match?.score ?? 0) - (a.match?.score ?? 0));
+
+        const candidatePath = sanitizeNewFolderPath(trimmed);
+        if (candidatePath && !this.folderSet.has(candidatePath.toLowerCase())) {
+            matches.push({ path: candidatePath, isCreate: true });
+        }
+
+        return matches;
     }
 
-    getItemText(item: string): string {
-        return item === "" ? "(Vault root)" : item;
+    renderSuggestion(item: FolderOption, el: HTMLElement): void {
+        if (item.isCreate) {
+            el.createEl("div", {
+                cls: "suggestion-title",
+                text: `+ Create folder "${item.path}"`,
+            });
+            el.createEl("div", {
+                cls: "suggestion-description",
+                text: "Creates this folder in your vault and selects it",
+            });
+            return;
+        }
+
+        const label = item.path === "" ? "(Vault root)" : item.path;
+        const titleEl = el.createEl("div", { cls: "suggestion-title" });
+        if (item.match) {
+            renderMatches(titleEl, label, item.match.matches);
+        } else {
+            titleEl.setText(label);
+        }
     }
 
-    onChooseItem(item: string): void {
-        this.onChoose(item);
+    onChooseSuggestion(item: FolderOption): void {
+        if (!item.isCreate) {
+            this.onChoose(item.path);
+            return;
+        }
+
+        void (async () => {
+            try {
+                const created = await ensureFolderCreated(this.app, item.path);
+                if (created) {
+                    new Notice(`Created folder '${item.path}'.`);
+                    this.onChoose(item.path);
+                }
+            } catch (err) {
+                new Notice(`Failed to create folder: ${err instanceof Error ? err.message : String(err)}`);
+            }
+        })();
     }
 }
 
