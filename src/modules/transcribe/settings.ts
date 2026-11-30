@@ -2,6 +2,7 @@ import { App, Notice, Setting } from "obsidian";
 import { addVaultFolderPickerSetting, browseLocalFile } from "../../utils/vaultPickers";
 import {
     testFasterWhisper,
+    testFfmpeg,
     testLlamaCli,
     testLlamaServer,
     testWhisperCli,
@@ -12,16 +13,19 @@ import {
 export type SttEngineType = "whisper-cli" | "whisper-server" | "faster-whisper";
 export type LlmEngineMode = "llama-server" | "llama-cli";
 export type LlamaMtpMode = "builtin" | "separate" | "off";
+export type WhisperParallelMode = "auto" | "1" | "2" | "3" | "4";
 
 export interface TranscribeSettings {
     enabled: boolean;
     targetFolder: string;
     ytDlpPath: string;
+    ffmpegPath: string;
     sttEngine: SttEngineType;
     whisperCliPath: string;
     whisperModelPath: string;
     whisperServerUrl: string;
     whisperLanguage: string;
+    whisperParallelMode: WhisperParallelMode;
     fasterWhisperPythonPath: string;
     fasterWhisperModel: string;
     fasterWhisperComputeType: "float16" | "int8" | "int8_float16";
@@ -49,11 +53,13 @@ export const DEFAULT_TRANSCRIBE_SETTINGS: TranscribeSettings = {
     enabled: true,
     targetFolder: "",
     ytDlpPath: "yt-dlp",
+    ffmpegPath: "ffmpeg",
     sttEngine: "whisper-cli",
     whisperCliPath: "whisper-cli.exe",
     whisperModelPath: "",
     whisperServerUrl: "http://127.0.0.1:8081/inference",
     whisperLanguage: "auto",
+    whisperParallelMode: "auto",
     fasterWhisperPythonPath: "python",
     fasterWhisperModel: "large-v3-turbo",
     fasterWhisperComputeType: "float16",
@@ -115,6 +121,14 @@ export function normalizeTranscribeSettings(
             ? data.llamaMtpMode
             : "builtin";
 
+    const whisperParallelMode: WhisperParallelMode =
+        data?.whisperParallelMode === "1" ||
+        data?.whisperParallelMode === "2" ||
+        data?.whisperParallelMode === "3" ||
+        data?.whisperParallelMode === "4"
+            ? data.whisperParallelMode
+            : "auto";
+
     const computeType: "float16" | "int8" | "int8_float16" =
         data?.fasterWhisperComputeType === "int8" || data?.fasterWhisperComputeType === "int8_float16"
             ? data.fasterWhisperComputeType
@@ -129,6 +143,7 @@ export function normalizeTranscribeSettings(
         enabled: data?.enabled ?? DEFAULT_TRANSCRIBE_SETTINGS.enabled,
         targetFolder: folder,
         ytDlpPath: String(data?.ytDlpPath ?? DEFAULT_TRANSCRIBE_SETTINGS.ytDlpPath).trim() || "yt-dlp",
+        ffmpegPath: String(data?.ffmpegPath ?? DEFAULT_TRANSCRIBE_SETTINGS.ffmpegPath).trim() || "ffmpeg",
         sttEngine,
         whisperCliPath:
             String(data?.whisperCliPath ?? DEFAULT_TRANSCRIBE_SETTINGS.whisperCliPath).trim() || "whisper-cli.exe",
@@ -137,6 +152,7 @@ export function normalizeTranscribeSettings(
             String(data?.whisperServerUrl ?? DEFAULT_TRANSCRIBE_SETTINGS.whisperServerUrl).trim() ||
             DEFAULT_TRANSCRIBE_SETTINGS.whisperServerUrl,
         whisperLanguage: String(data?.whisperLanguage ?? "auto").trim() || "auto",
+        whisperParallelMode,
         fasterWhisperPythonPath:
             String(data?.fasterWhisperPythonPath ?? DEFAULT_TRANSCRIBE_SETTINGS.fasterWhisperPythonPath).trim() ||
             "python",
@@ -253,7 +269,7 @@ export class TranscribeSettingsRenderer {
 
         new Setting(containerEl)
             .setName("Enable transcribe pipeline")
-            .setDesc("Register Transcribe in the floating assistant dot and enable the Dual-Pane Review Workspace.")
+            .setDesc("Pipeline order: yt-dlp → load Whisper (max) → unload Whisper → load llama-server (max) → unload LLM → notify done.")
             .addToggle((toggle) =>
                 toggle.setValue(cfg.enabled).onChange(async (value) => {
                     cfg.enabled = value;
@@ -273,7 +289,7 @@ export class TranscribeSettingsRenderer {
 
         this.addFileBrowseSetting(containerEl, {
             name: "yt-dlp executable path",
-            desc: "Select yt-dlp.exe (or leave 'yt-dlp' if on PATH). Test also verifies ffmpeg.",
+            desc: "Select yt-dlp.exe (or leave 'yt-dlp' if on PATH).",
             placeholder: "yt-dlp",
             value: cfg.ytDlpPath,
             dialogTitle: "Select yt-dlp executable",
@@ -283,6 +299,20 @@ export class TranscribeSettingsRenderer {
                 await this.plugin.saveSettings();
             },
             onTest: () => testYtDlp(cfg),
+        });
+
+        this.addFileBrowseSetting(containerEl, {
+            name: "ffmpeg executable path",
+            desc: "Select ffmpeg.exe (passed to yt-dlp via --ffmpeg-location for 16 kHz mono WAV extraction).",
+            placeholder: "ffmpeg",
+            value: cfg.ffmpegPath,
+            dialogTitle: "Select ffmpeg executable",
+            filters: EXE_FILTERS,
+            onChange: async (value) => {
+                cfg.ffmpegPath = value || "ffmpeg";
+                await this.plugin.saveSettings();
+            },
+            onTest: () => testFfmpeg(cfg),
         });
 
         containerEl.createEl("h4", { text: "Speech-to-Text Engine" });
@@ -300,6 +330,23 @@ export class TranscribeSettingsRenderer {
                         cfg.sttEngine = value as SttEngineType;
                         await this.plugin.saveSettings();
                         rerender();
+                    }),
+            );
+
+        new Setting(containerEl)
+            .setName("Parallel whisper workers")
+            .setDesc("Auto inspects free GPU VRAM (via nvidia-smi) to pick optimal whisper.cpp -p processors or faster-whisper batch size.")
+            .addDropdown((dropdown) =>
+                dropdown
+                    .addOption("auto", "Auto (optimal VRAM)")
+                    .addOption("1", "1 worker (lowest VRAM)")
+                    .addOption("2", "2 parallel workers")
+                    .addOption("3", "3 parallel workers")
+                    .addOption("4", "4 parallel workers (max speed)")
+                    .setValue(cfg.whisperParallelMode)
+                    .onChange(async (value) => {
+                        cfg.whisperParallelMode = value as WhisperParallelMode;
+                        await this.plugin.saveSettings();
                     }),
             );
 
@@ -407,11 +454,11 @@ export class TranscribeSettingsRenderer {
 
         new Setting(containerEl)
             .setName("llama.cpp execution mode")
-            .setDesc("Server mode supports MTP (--draft-max 4) and on-demand start/stop for clean VRAM release.")
+            .setDesc("Recommended: llama-server loads the GGUF once after Whisper unloads, scores all batches with MTP, then unloads completely.")
             .addDropdown((dropdown) =>
                 dropdown
-                    .addOption("llama-server", "llama-server.exe (Recommended, MTP supported)")
-                    .addOption("llama-cli", "llama-cli.exe (Subprocess)")
+                    .addOption("llama-server", "llama-server.exe (Recommended, MTP + auto unload)")
+                    .addOption("llama-cli", "llama-cli.exe (Legacy subprocess)")
                     .setValue(cfg.llmMode)
                     .onChange(async (value) => {
                         cfg.llmMode = value as LlmEngineMode;
@@ -423,7 +470,7 @@ export class TranscribeSettingsRenderer {
         if (cfg.llmMode === "llama-server") {
             this.addFileBrowseSetting(containerEl, {
                 name: "llama-server executable path",
-                desc: "Path to llama-server.exe. Used when auto-managing the server lifecycle and for testing.",
+                desc: "Path to llama-server.exe. Loaded at max GPU layers after Whisper finishes and killed immediately after.",
                 placeholder: "C:\\path\\to\\llama-server.exe",
                 value: cfg.llamaServerPath,
                 dialogTitle: "Select llama-server executable",
@@ -436,8 +483,8 @@ export class TranscribeSettingsRenderer {
             });
 
             new Setting(containerEl)
-                .setName("Auto-start & stop llama-server per job")
-                .setDesc("Launch llama-server.exe on demand with the model below and kill its process tree when done to free VRAM.")
+                .setName("Auto-start & unload llama-server per job")
+                .setDesc("Start llama-server.exe only after Whisper unloads, then terminate its process tree when highlighting completes.")
                 .addToggle((toggle) =>
                     toggle.setValue(cfg.llamaServerAutoManage).onChange(async (value) => {
                         cfg.llamaServerAutoManage = value;
@@ -447,7 +494,7 @@ export class TranscribeSettingsRenderer {
 
             new Setting(containerEl)
                 .setName("llama-server base URL")
-                .setDesc("Host and port for llama-server (used directly if already running, or bound when auto-started).")
+                .setDesc("Host and port bound when auto-started (or used directly if auto-manage is off).")
                 .addText((text) => {
                     text.inputEl.addClass("wop-path-input");
                     return text

@@ -153,7 +153,11 @@ function formatSpawnError(command: string, err: unknown): string {
     return err instanceof Error ? err.message : String(err);
 }
 
-function runQuickCommand(command: string, args: string[], timeoutMs = 15000): Promise<{ code: number | null; stdout: string; stderr: string }> {
+function runQuickCommand(
+    command: string,
+    args: string[],
+    timeoutMs = 15000,
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
     return new Promise((resolve, reject) => {
         const child = spawn(command, args, { windowsHide: true });
         let stdout = "";
@@ -192,7 +196,6 @@ function runQuickCommand(command: string, args: string[], timeoutMs = 15000): Pr
             if (!settled) {
                 settled = true;
                 clearTimeout(timer);
-                // Always ensure child tree is terminated so zero VRAM/handles linger after tests.
                 void finalizeKill().finally(() => {
                     resolve({ code, stdout, stderr });
                 });
@@ -213,27 +216,65 @@ async function fileExists(filePath: string): Promise<boolean> {
     }
 }
 
+/**
+ * Queries free NVIDIA GPU VRAM (in MiB) using nvidia-smi without allocating any CUDA context.
+ */
+async function detectFreeVramMiB(): Promise<number | null> {
+    try {
+        const res = await runQuickCommand(
+            "nvidia-smi",
+            ["--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+            5000,
+        );
+        if (res.code !== 0) {
+            return null;
+        }
+        const firstLine = res.stdout.trim().split(/\r?\n/)[0]?.trim();
+        const mib = Number(firstLine);
+        return Number.isFinite(mib) && mib > 0 ? mib : null;
+    } catch {
+        return null;
+    }
+}
+
+async function resolveWhisperParallelWorkers(settings: TranscribeSettings): Promise<{
+    workers: number;
+    batchSize: number;
+}> {
+    if (settings.whisperParallelMode !== "auto") {
+        const manual = Math.max(1, Math.min(4, Number(settings.whisperParallelMode) || 1));
+        return { workers: manual, batchSize: manual * 8 };
+    }
+
+    const freeMiB = await detectFreeVramMiB();
+    if (freeMiB === null || freeMiB < 4096) {
+        return { workers: 1, batchSize: 8 };
+    }
+    if (freeMiB < 7680) {
+        return { workers: 2, batchSize: 16 };
+    }
+    if (freeMiB < 11500) {
+        return { workers: 3, batchSize: 24 };
+    }
+    return { workers: 4, batchSize: 32 };
+}
+
 export async function testYtDlp(settings: TranscribeSettings): Promise<ExecutableTestResult> {
     const res = await runQuickCommand(settings.ytDlpPath, ["--version"]);
     if (res.code !== 0) {
         return { ok: false, message: `yt-dlp failed: ${res.stderr.trim() || `exit ${String(res.code)}`}` };
     }
     const ytVer = res.stdout.trim().split(/\r?\n/)[0] ?? "unknown";
+    return { ok: true, message: `yt-dlp ${ytVer} ready.` };
+}
 
-    try {
-        const ff = await runQuickCommand("ffmpeg", ["-version"]);
-        const ffLine = ff.stdout.trim().split(/\r?\n/)[0] ?? "found";
-        if (ff.code === 0) {
-            return { ok: true, message: `yt-dlp ${ytVer} + ${ffLine.slice(0, 48)}` };
-        }
-    } catch {
-        // ffmpeg check optional for faster-whisper, required for whisper.cpp WAV conversion.
+export async function testFfmpeg(settings: TranscribeSettings): Promise<ExecutableTestResult> {
+    const res = await runQuickCommand(settings.ffmpegPath, ["-version"]);
+    if (res.code !== 0) {
+        return { ok: false, message: `ffmpeg failed: ${res.stderr.trim() || `exit ${String(res.code)}`}` };
     }
-
-    return {
-        ok: true,
-        message: `yt-dlp ${ytVer} OK (warning: ffmpeg not found in PATH — needed for WAV conversion).`,
-    };
+    const line = res.stdout.trim().split(/\r?\n/)[0] ?? "found";
+    return { ok: true, message: line.slice(0, 72) };
 }
 
 export async function testWhisperCli(settings: TranscribeSettings): Promise<ExecutableTestResult> {
@@ -250,7 +291,11 @@ export async function testWhisperCli(settings: TranscribeSettings): Promise<Exec
     if (!(await fileExists(settings.whisperModelPath))) {
         return { ok: false, message: `Model file not found: ${settings.whisperModelPath}` };
     }
-    return { ok: true, message: `whisper-cli & model (${path.basename(settings.whisperModelPath)}) ready.` };
+    const { workers } = await resolveWhisperParallelWorkers(settings);
+    return {
+        ok: true,
+        message: `whisper-cli & ${path.basename(settings.whisperModelPath)} ready (${workers} parallel worker${workers > 1 ? "s" : ""}).`,
+    };
 }
 
 export async function testWhisperServer(settings: TranscribeSettings): Promise<ExecutableTestResult> {
@@ -278,7 +323,8 @@ export async function testFasterWhisper(settings: TranscribeSettings): Promise<E
     if (res.code !== 0) {
         return { ok: false, message: res.stderr.trim().slice(-240) || `Python exited with ${String(res.code)}` };
     }
-    return { ok: true, message: res.stdout.trim() || "faster-whisper OK." };
+    const { batchSize } = await resolveWhisperParallelWorkers(settings);
+    return { ok: true, message: `${res.stdout.trim() || "faster-whisper OK"} (batch=${batchSize})` };
 }
 
 export async function testLlamaServer(settings: TranscribeSettings): Promise<ExecutableTestResult> {
@@ -355,9 +401,15 @@ function buildLlamaServerArgs(settings: TranscribeSettings, host: string, port: 
         args.push("-fa", "on");
     }
 
-    // Handle both built-in MTP (same GGUF) and separate MTP/draft GGUF with n-max.
     if (settings.llamaMtpMode === "separate" && settings.llamaMtpModelPath) {
-        args.push("-md", settings.llamaMtpModelPath, "-ngld", String(settings.llamaNgl), "--draft-max", String(settings.llamaMtpMax));
+        args.push(
+            "-md",
+            settings.llamaMtpModelPath,
+            "-ngld",
+            String(settings.llamaNgl),
+            "--draft-max",
+            String(settings.llamaMtpMax),
+        );
     } else if (settings.llamaMtpMode === "builtin") {
         args.push("--draft-max", String(settings.llamaMtpMax));
     }
@@ -374,6 +426,15 @@ export class TranscribePipelineRunner {
         await Promise.all(procs.map((proc) => killProcessTree(proc)));
     }
 
+    /**
+     * Strict VRAM-safe sequential lifecycle:
+     * 1. yt-dlp (with ffmpeg-location)
+     * 2. Load Whisper at max optimal parallelism
+     * 3. Unload Whisper + release VRAM + delete temp audio
+     * 4. Load llama-server at max GPU layers (MTP enabled)
+     * 5. Unload llama-server + release 100% VRAM
+     * 6. Emit Ready state & notification
+     */
     async runJob(
         url: string,
         settings: TranscribeSettings,
@@ -382,33 +443,55 @@ export class TranscribePipelineRunner {
         const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "wop-transcribe-"));
 
         try {
-            // Stage 1: Audio Ingestion (0% -> 20%)
-            onProgress({ status: "downloading", progress: 2, stageLabel: "Fetching metadata & audio" });
+            // Stage 1: yt-dlp audio ingestion (0% -> 15%)
+            onProgress({ status: "downloading", progress: 2, stageLabel: "yt-dlp: Fetching metadata" });
             const title = await this.fetchTitle(url, settings);
-            onProgress({ status: "downloading", progress: 6, stageLabel: "Downloading audio", title });
+            onProgress({ status: "downloading", progress: 5, stageLabel: "yt-dlp: Downloading audio", title });
 
             const audioPath = await this.downloadAudio(url, tempDir, settings, (dlPct) => {
-                const mapped = 6 + (dlPct / 100) * 14;
-                onProgress({ status: "downloading", progress: mapped, stageLabel: "Downloading audio", title });
+                const mapped = 5 + (dlPct / 100) * 10;
+                onProgress({ status: "downloading", progress: mapped, stageLabel: "yt-dlp: Downloading audio", title });
             });
 
-            // Stage 2: Speech-to-Text (20% -> 85%)
-            onProgress({ status: "transcribing", progress: 20, stageLabel: "Transcribing audio", title });
-            const rawSegments = await this.runStt(audioPath, tempDir, settings, (sttPct) => {
-                const mapped = 20 + (sttPct / 100) * 65;
-                onProgress({ status: "transcribing", progress: mapped, stageLabel: "Transcribing audio", title });
+            // Stage 2: Load Whisper at max optimal VRAM parallelism (15% -> 75%)
+            const parallel = await resolveWhisperParallelWorkers(settings);
+            onProgress({
+                status: "transcribing",
+                progress: 16,
+                stageLabel: `Whisper (${parallel.workers}x parallel): Transcribing`,
+                title,
+            });
+            const rawSegments = await this.runStt(audioPath, tempDir, settings, parallel, (sttPct) => {
+                const mapped = 16 + (sttPct / 100) * 59;
+                onProgress({
+                    status: "transcribing",
+                    progress: mapped,
+                    stageLabel: `Whisper (${parallel.workers}x): Transcribing`,
+                    title,
+                });
             });
 
-            // Stage 3: Sentence Highlighting via llama.cpp (85% -> 100%)
-            onProgress({ status: "highlighting", progress: 85, stageLabel: "Extracting key highlights", title });
-            const segments = await this.runHighlighting(rawSegments, settings, (hlPct) => {
-                const mapped = 85 + (hlPct / 100) * 14;
-                onProgress({ status: "highlighting", progress: mapped, stageLabel: "Extracting key highlights", title });
+            // Stage 3: Explicitly unload Whisper & reclaim VRAM before loading LLM (75% -> 78%)
+            onProgress({ status: "transcribing", progress: 76, stageLabel: "Unloading Whisper & freeing VRAM", title });
+            await this.killAll();
+            await fs.rm(audioPath, { force: true }).catch(() => undefined);
+            // Brief settle pause so Windows CUDA driver releases Whisper VRAM before LLM loads.
+            await new Promise((resolve) => setTimeout(resolve, 500));
+
+            // Stage 4 & 5: Load LLM max (llama-server + MTP) -> score -> unload LLM (78% -> 100%)
+            onProgress({ status: "highlighting", progress: 79, stageLabel: "Loading LLM (llama-server)", title });
+            const segments = await this.runHighlighting(rawSegments, settings, (hlPct, label) => {
+                const mapped = 80 + (hlPct / 100) * 18;
+                onProgress({ status: "highlighting", progress: mapped, stageLabel: label, title });
             });
 
-            onProgress({ status: "ready", progress: 100, stageLabel: "Ready", title });
+            onProgress({ status: "highlighting", progress: 99, stageLabel: "Unloading LLM & freeing VRAM", title });
+            await this.killAll();
+
+            onProgress({ status: "ready", progress: 100, stageLabel: "Done", title });
             return { title, segments };
         } finally {
+            await this.killAll();
             await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
         }
     }
@@ -506,6 +589,9 @@ export class TranscribePipelineRunner {
         const outTemplate = path.join(tempDir, `audio.%(ext)s`);
 
         const args = ["--no-playlist", "--newline", "-x", "--audio-format", ext];
+        if (settings.ffmpegPath && settings.ffmpegPath !== "ffmpeg") {
+            args.push("--ffmpeg-location", settings.ffmpegPath);
+        }
         if (useWav) {
             args.push("--postprocessor-args", "ffmpeg:-ar 16000 -ac 1");
         }
@@ -539,21 +625,23 @@ export class TranscribePipelineRunner {
         audioPath: string,
         tempDir: string,
         settings: TranscribeSettings,
+        parallel: { workers: number; batchSize: number },
         onPercent: (pct: number) => void,
     ): Promise<TranscriptSegment[]> {
         if (settings.sttEngine === "whisper-cli") {
-            return this.runWhisperCli(audioPath, tempDir, settings, onPercent);
+            return this.runWhisperCli(audioPath, tempDir, settings, parallel.workers, onPercent);
         }
         if (settings.sttEngine === "whisper-server") {
             return this.runWhisperServer(audioPath, settings, onPercent);
         }
-        return this.runFasterWhisper(audioPath, settings, onPercent);
+        return this.runFasterWhisper(audioPath, settings, parallel.batchSize, onPercent);
     }
 
     private async runWhisperCli(
         audioPath: string,
         tempDir: string,
         settings: TranscribeSettings,
+        workers: number,
         onPercent: (pct: number) => void,
     ): Promise<TranscriptSegment[]> {
         if (!settings.whisperModelPath) {
@@ -561,11 +649,16 @@ export class TranscribePipelineRunner {
         }
 
         const outBase = path.join(tempDir, "transcript");
+        const threadsPerWorker = Math.max(1, Math.floor(settings.llamaThreads / Math.max(1, workers)));
         const args = [
             "-m",
             settings.whisperModelPath,
             "-f",
             audioPath,
+            "-p",
+            String(workers),
+            "-t",
+            String(threadsPerWorker),
             "-oj",
             "-of",
             outBase,
@@ -711,22 +804,33 @@ export class TranscribePipelineRunner {
     private async runFasterWhisper(
         audioPath: string,
         settings: TranscribeSettings,
+        batchSize: number,
         onPercent: (pct: number) => void,
     ): Promise<TranscriptSegment[]> {
-        // Explicit GC + CUDA cache cleanup before exiting so zero VRAM lingers.
+        // Uses BatchedInferencePipeline (when available) for parallel GPU throughput + explicit VRAM cleanup.
         const pyScript = [
             "import gc, json, sys",
             "from faster_whisper import WhisperModel",
-            "audio_path, model_name, compute_type, lang = sys.argv[1:5]",
+            "try:",
+            "    from faster_whisper import BatchedInferencePipeline",
+            "except Exception:",
+            "    BatchedInferencePipeline = None",
+            "audio_path, model_name, compute_type, lang, batch_sz = sys.argv[1:6]",
+            "batch_sz = int(batch_sz)",
             "model = WhisperModel(model_name, device='auto', compute_type=compute_type)",
+            "pipe = BatchedInferencePipeline(model=model) if (BatchedInferencePipeline and batch_sz > 1) else None",
             "try:",
             "    kw = {} if lang == 'auto' else {'language': lang}",
-            "    segments, info = model.transcribe(audio_path, beam_size=5, **kw)",
+            "    if pipe is not None:",
+            "        segments, info = pipe.transcribe(audio_path, batch_size=batch_sz, **kw)",
+            "    else:",
+            "        segments, info = model.transcribe(audio_path, beam_size=5, **kw)",
             "    dur = float(getattr(info, 'duration', 0.0) or 0.0)",
             "    for seg in segments:",
             "        pct = min(100.0, (seg.end / dur) * 100.0) if dur > 0 else 50.0",
             "        print(json.dumps({'type':'seg','start':seg.start,'end':seg.end,'text':seg.text.strip(),'pct':pct}), flush=True)",
             "finally:",
+            "    del pipe",
             "    del model",
             "    gc.collect()",
         ].join("\n");
@@ -741,6 +845,7 @@ export class TranscribePipelineRunner {
                 settings.fasterWhisperModel,
                 settings.fasterWhisperComputeType,
                 settings.whisperLanguage,
+                String(batchSize),
             ],
             {
                 onStdoutLine: (line) => {
@@ -837,10 +942,10 @@ export class TranscribePipelineRunner {
     private async runHighlighting(
         segments: TranscriptSegment[],
         settings: TranscribeSettings,
-        onPercent: (pct: number) => void,
+        onPercent: (pct: number, label: string) => void,
     ): Promise<TranscriptSegment[]> {
         if (segments.length === 0) {
-            onPercent(100);
+            onPercent(100, "Done");
             return segments;
         }
 
@@ -852,6 +957,7 @@ export class TranscribePipelineRunner {
                 settings.llamaServerAutoManage &&
                 !(await this.isLlamaServerHealthy(settings.llamaServerUrl))
             ) {
+                onPercent(5, "Loading llama-server (max GPU)");
                 managedServer = await this.startManagedLlamaServer(settings);
             }
 
@@ -877,7 +983,7 @@ export class TranscribePipelineRunner {
 
                 const batchIds = parseHighlightedIds(rawOutput);
                 batchIds.forEach((id) => highlightedIds.add(id));
-                onPercent(((b + 1) / totalBatches) * 100);
+                onPercent(10 + ((b + 1) / totalBatches) * 90, `LLM highlighting (${b + 1}/${totalBatches})`);
             }
 
             return segments.map((seg) => ({
@@ -885,7 +991,6 @@ export class TranscribePipelineRunner {
                 highlight: highlightedIds.has(seg.id),
             }));
         } finally {
-            // Thoroughly tear down managed llama-server process tree to release 100% of VRAM.
             if (managedServer) {
                 this.activeProcesses.delete(managedServer);
                 await killProcessTree(managedServer);
