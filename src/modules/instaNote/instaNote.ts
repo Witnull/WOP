@@ -4,6 +4,7 @@ import {
     Notice,
     SearchResult,
     TFile,
+    TFolder,
     WorkspaceLeaf,
     moment,
     normalizePath,
@@ -12,6 +13,7 @@ import {
     setIcon,
 } from "obsidian";
 import { AssistantDotModule, getElectronRemote } from "../assistantDot/assistantDot";
+import { VaultFolderSuggestModal } from "../../utils/vaultPickers";
 import type { InstaNoteSettings } from "./settings";
 
 interface InstaNotePluginApi {
@@ -25,16 +27,40 @@ interface InstaNotePluginApi {
     assistantDot?: AssistantDotModule;
 }
 
-interface ScoredFileMatch {
-    file: TFile;
-    result: SearchResult;
+interface OmnibarOption {
+    kind: "file" | "create";
+    file?: TFile;
+    title: string;
+    subtitle: string;
+    isSameFolder?: boolean;
+    match?: SearchResult;
+    createFolder?: string;
+    createTitle?: string;
 }
 
-const MAX_SUGGESTIONS = 8;
+const MAX_SEARCH_RESULTS = 6;
+const MAX_SIBLING_RESULTS = 12;
+
+function folderPathOfFile(file: TFile | null | undefined): string {
+    const parent = file?.parent;
+    if (!parent || parent.isRoot() || parent.path === "/") {
+        return "";
+    }
+    return normalizePath(parent.path);
+}
+
+function shortFolderLabel(folderPath: string): string {
+    if (!folderPath) {
+        return "Root";
+    }
+    const parts = folderPath.split("/").filter(Boolean);
+    return parts[parts.length - 1] ?? "Root";
+}
 
 export class InstaNoteModule {
     private readonly plugin: InstaNotePluginApi;
     private readonly trackedLeaves = new WeakSet<WorkspaceLeaf>();
+    private readonly folderSyncCallbacks = new Map<WorkspaceLeaf, (file: TFile) => void>();
 
     constructor(plugin: InstaNotePluginApi) {
         this.plugin = plugin;
@@ -49,15 +75,17 @@ export class InstaNoteModule {
             },
         });
 
-        // Track note changes inside any Insta Note popout leaf so the last opened tab is saved.
         this.plugin.registerEvent(
             this.plugin.app.workspace.on("file-open", (file) => {
-                if (!file || !this.plugin.settings.instaNote.restoreLastTab) {
+                if (!file) {
                     return;
                 }
                 const activeLeaf = this.plugin.app.workspace.getMostRecentLeaf();
                 if (activeLeaf && this.trackedLeaves.has(activeLeaf)) {
-                    this.rememberOpenedFile(file);
+                    if (this.plugin.settings.instaNote.restoreLastTab) {
+                        this.rememberOpenedFile(file);
+                    }
+                    this.folderSyncCallbacks.get(activeLeaf)?.(file);
                 }
             }),
         );
@@ -94,6 +122,7 @@ export class InstaNoteModule {
 
     destroy(): void {
         this.plugin.assistantDot?.unregisterMode("insta-note");
+        this.folderSyncCallbacks.clear();
     }
 
     async openInstaNotePopout(): Promise<void> {
@@ -111,7 +140,6 @@ export class InstaNoteModule {
         });
         this.trackedLeaves.add(leaf);
 
-        // Open initial note: restored last tab (if enabled) -> configured default open page -> empty omnibar.
         const initialFile = this.resolveInitialNote();
         if (initialFile) {
             await leaf.openFile(initialFile, { active: true });
@@ -119,7 +147,7 @@ export class InstaNoteModule {
 
         window.setTimeout(() => {
             this.configurePopoutWindow(leaf);
-            this.mountOmnibar(leaf, !initialFile);
+            this.mountOmnibar(leaf, initialFile, !initialFile);
         }, 60);
     }
 
@@ -159,7 +187,6 @@ export class InstaNoteModule {
             }
         }
 
-        // Reuse Obsidian's built-in linkpath resolver for bare note names.
         return this.plugin.app.metadataCache.getFirstLinkpathDest(cleaned, "");
     }
 
@@ -215,6 +242,7 @@ export class InstaNoteModule {
             }
 
             browserWin.on("close", () => {
+                this.folderSyncCallbacks.delete(leaf);
                 let dirty = false;
                 if (this.plugin.settings.instaNote.rememberSize && !browserWin.isDestroyed()) {
                     const bounds = browserWin.getBounds();
@@ -237,7 +265,7 @@ export class InstaNoteModule {
         }
     }
 
-    private mountOmnibar(leaf: WorkspaceLeaf, focusOmnibar: boolean): void {
+    private mountOmnibar(leaf: WorkspaceLeaf, initialFile: TFile | null, focusOmnibar: boolean): void {
         const leafEl = this.getLeafContainer(leaf);
         if (!leafEl) {
             return;
@@ -245,36 +273,79 @@ export class InstaNoteModule {
 
         leafEl.querySelector(".wop-instanote-bar")?.remove();
 
-        const barEl = leafEl.ownerDocument.createElement("div");
+        const doc = leafEl.ownerDocument;
+        let activeFolderPath = initialFile
+            ? folderPathOfFile(initialFile)
+            : this.plugin.settings.instaNote.defaultFolder;
+
+        const barEl = doc.createElement("div");
         barEl.className = "wop-instanote-bar";
 
-        const searchWrap = leafEl.ownerDocument.createElement("div");
+        // 1. Active Folder Picker Chip (1-click switch target folder or create new folder)
+        const folderBtn = doc.createElement("button");
+        folderBtn.type = "button";
+        folderBtn.className = "wop-instanote-folder-chip";
+        const folderIcon = doc.createElement("span");
+        folderIcon.className = "wop-instanote-icon";
+        setIcon(folderIcon, "folder");
+        const folderLabelEl = doc.createElement("span");
+        folderLabelEl.className = "wop-instanote-folder-label";
+        folderBtn.appendChild(folderIcon);
+        folderBtn.appendChild(folderLabelEl);
+
+        const updateFolderChip = (nextFolder: string): void => {
+            activeFolderPath = nextFolder;
+            folderLabelEl.textContent = shortFolderLabel(nextFolder);
+            folderBtn.title = `Active folder: ${nextFolder || "(Vault root)"} — click to pick another folder`;
+        };
+        updateFolderChip(activeFolderPath);
+
+        this.folderSyncCallbacks.set(leaf, (openedFile) => {
+            updateFolderChip(folderPathOfFile(openedFile));
+        });
+
+        // 2. Quick New Note in Active Folder button (1-click)
+        const newNoteBtn = doc.createElement("button");
+        newNoteBtn.type = "button";
+        newNoteBtn.className = "clickable-icon wop-instanote-new-btn";
+        newNoteBtn.title = "New note in current folder";
+        setIcon(newNoteBtn, "file-plus-2");
+
+        // 3. Same-Folder Sibling Notes button (1-click fast switcher)
+        const siblingsBtn = doc.createElement("button");
+        siblingsBtn.type = "button";
+        siblingsBtn.className = "clickable-icon wop-instanote-siblings-btn";
+        siblingsBtn.title = "View notes in current folder";
+        setIcon(siblingsBtn, "files");
+
+        // 4. Clean Omnibar Search Input
+        const searchWrap = doc.createElement("div");
         searchWrap.className = "wop-instanote-search-wrap";
 
-        const inputEl = leafEl.ownerDocument.createElement("input");
+        const inputEl = doc.createElement("input");
         inputEl.className = "wop-instanote-input";
         inputEl.type = "text";
-        inputEl.placeholder = "Search vault notes or press Enter for new note...";
+        inputEl.placeholder = "Search or Folder/Note (Shift+Enter to create)...";
         searchWrap.appendChild(inputEl);
 
-        const resultsEl = leafEl.ownerDocument.createElement("div");
+        const resultsEl = doc.createElement("div");
         resultsEl.className = "wop-instanote-results";
         searchWrap.appendChild(resultsEl);
 
-        const controlsEl = leafEl.ownerDocument.createElement("div");
+        // 5. Right Controls: Transparency Slider + Always-on-Top Pin
+        const controlsEl = doc.createElement("div");
         controlsEl.className = "wop-instanote-controls";
 
-        // Live opacity slider using Electron's native BrowserWindow.setOpacity()
-        const opacityWrap = leafEl.ownerDocument.createElement("label");
+        const opacityWrap = doc.createElement("label");
         opacityWrap.className = "wop-instanote-opacity-wrap";
         opacityWrap.title = "Window transparency";
 
-        const opacityIcon = leafEl.ownerDocument.createElement("span");
+        const opacityIcon = doc.createElement("span");
         opacityIcon.className = "wop-instanote-icon";
         setIcon(opacityIcon, "contrast");
         opacityWrap.appendChild(opacityIcon);
 
-        const opacitySlider = leafEl.ownerDocument.createElement("input");
+        const opacitySlider = doc.createElement("input");
         opacitySlider.className = "wop-instanote-opacity-slider";
         opacitySlider.type = "range";
         opacitySlider.min = "0.3";
@@ -283,16 +354,22 @@ export class InstaNoteModule {
         opacitySlider.value = String(this.plugin.settings.instaNote.opacity);
         opacityWrap.appendChild(opacitySlider);
 
+        const opacityValEl = doc.createElement("span");
+        opacityValEl.className = "wop-instanote-opacity-value";
+        opacityValEl.textContent = `${Math.round(this.plugin.settings.instaNote.opacity * 100)}%`;
+        opacityWrap.appendChild(opacityValEl);
+
         opacitySlider.addEventListener("input", () => {
             const val = Math.max(0.3, Math.min(1, Number(opacitySlider.value) || 0.95));
             this.applyPopoutOpacity(leaf, val);
             this.plugin.settings.instaNote.opacity = val;
+            opacityValEl.textContent = `${Math.round(val * 100)}%`;
         });
         opacitySlider.addEventListener("change", () => {
             void this.plugin.saveSettings();
         });
 
-        const pinBtn = leafEl.ownerDocument.createElement("button");
+        const pinBtn = doc.createElement("button");
         pinBtn.className = "clickable-icon wop-instanote-pin-btn";
         pinBtn.type = "button";
         pinBtn.title = "Toggle always on top";
@@ -311,87 +388,202 @@ export class InstaNoteModule {
         controlsEl.appendChild(opacityWrap);
         controlsEl.appendChild(pinBtn);
 
+        barEl.appendChild(folderBtn);
+        barEl.appendChild(newNoteBtn);
+        barEl.appendChild(siblingsBtn);
         barEl.appendChild(searchWrap);
         barEl.appendChild(controlsEl);
 
         leafEl.insertBefore(barEl, leafEl.firstChild);
 
-        let currentMatches: ScoredFileMatch[] = [];
+        let currentOptions: OmnibarOption[] = [];
         let selectedIndex = 0;
 
         const hideResults = (): void => {
             resultsEl.empty();
             resultsEl.classList.remove("is-open");
-            currentMatches = [];
+            currentOptions = [];
             selectedIndex = 0;
         };
 
         const openSelectedFile = async (file: TFile): Promise<void> => {
             hideResults();
             inputEl.value = "";
+            updateFolderChip(folderPathOfFile(file));
             await leaf.openFile(file, { active: true });
             if (this.plugin.settings.instaNote.restoreLastTab) {
                 this.rememberOpenedFile(file);
             }
         };
 
-        const renderSuggestions = (): void => {
-            const query = inputEl.value.trim();
+        const parseCreateTarget = (rawQuery: string): { folder: string; title?: string } => {
+            const cleaned = rawQuery.trim().replace(/\\/g, "/");
+            if (!cleaned) {
+                return { folder: activeFolderPath };
+            }
+            if (cleaned.includes("/")) {
+                const idx = cleaned.lastIndexOf("/");
+                const folderPart = normalizePath(cleaned.slice(0, idx).replace(/^\/+|\/+$/g, ""));
+                const titlePart = cleaned.slice(idx + 1).trim();
+                return {
+                    folder: folderPart === "/" ? "" : folderPart,
+                    title: titlePart || undefined,
+                };
+            }
+            return { folder: activeFolderPath, title: cleaned };
+        };
+
+        const renderOptionList = (options: OmnibarOption[], sectionHeader?: string): void => {
             resultsEl.empty();
-            if (!query) {
-                hideResults();
-                return;
-            }
-
-            const fuzzy = prepareFuzzySearch(query);
-            const files = this.plugin.app.vault.getMarkdownFiles();
-            const scored: ScoredFileMatch[] = [];
-
-            for (const file of files) {
-                const match = fuzzy(file.basename) ?? fuzzy(file.path);
-                if (match) {
-                    scored.push({ file, result: match });
-                }
-            }
-
-            scored.sort((a, b) => b.result.score - a.result.score);
-            currentMatches = scored.slice(0, MAX_SUGGESTIONS);
+            currentOptions = options;
             selectedIndex = 0;
 
-            if (currentMatches.length === 0) {
-                const destLabel = this.plugin.settings.instaNote.defaultFolder
-                    ? `${this.plugin.settings.instaNote.defaultFolder}/`
-                    : "vault root";
-                const createHint = resultsEl.createDiv({ cls: "wop-instanote-result-item is-selected" });
-                createHint.setText(`Create new note "${query}" in ${destLabel}`);
-                createHint.addEventListener("mousedown", (evt) => {
-                    evt.preventDefault();
-                    void this.createAndOpenNote(leaf, query).then(() => {
-                        hideResults();
-                        inputEl.value = "";
-                    });
+            if (sectionHeader) {
+                resultsEl.createDiv({ cls: "wop-instanote-section-label", text: sectionHeader });
+            }
+
+            if (options.length === 0) {
+                resultsEl.createDiv({
+                    cls: "wop-instanote-empty-row",
+                    text: `No notes in ${shortFolderLabel(activeFolderPath)} yet. Press Enter to create one.`,
                 });
                 resultsEl.classList.add("is-open");
                 return;
             }
 
-            currentMatches.forEach((entry, idx) => {
-                const row = resultsEl.createDiv({
-                    cls: idx === selectedIndex ? "wop-instanote-result-item is-selected" : "wop-instanote-result-item",
-                });
-                const titleEl = row.createDiv({ cls: "wop-instanote-result-title" });
-                renderMatches(titleEl, entry.file.basename, entry.result.matches);
+            const activeFilePath = leaf.view instanceof MarkdownView ? leaf.view.file?.path : undefined;
 
-                const pathEl = row.createDiv({ cls: "wop-instanote-result-path" });
-                pathEl.setText(entry.file.parent?.path && entry.file.parent.path !== "/" ? entry.file.parent.path : "");
+            options.forEach((opt, idx) => {
+                const row = resultsEl.createDiv({
+                    cls:
+                        idx === selectedIndex
+                            ? "wop-instanote-result-item is-selected"
+                            : "wop-instanote-result-item",
+                });
+
+                if (opt.kind === "create") {
+                    row.addClass("is-create");
+                    row.createDiv({ cls: "wop-instanote-result-title", text: opt.title });
+                    row.createDiv({ cls: "wop-instanote-result-path", text: opt.subtitle });
+                    row.addEventListener("mousedown", (evt) => {
+                        evt.preventDefault();
+                        void this.createAndOpenNote(leaf, opt.createFolder ?? activeFolderPath, opt.createTitle).then(
+                            (created) => {
+                                hideResults();
+                                inputEl.value = "";
+                                if (created) {
+                                    updateFolderChip(folderPathOfFile(created));
+                                }
+                            },
+                        );
+                    });
+                    return;
+                }
+
+                const titleWrap = row.createDiv({ cls: "wop-instanote-result-title-wrap" });
+                const titleEl = titleWrap.createSpan({ cls: "wop-instanote-result-title" });
+                if (opt.match) {
+                    renderMatches(titleEl, opt.title, opt.match.matches);
+                } else {
+                    titleEl.setText(opt.title);
+                }
+                if (opt.file && opt.file.path === activeFilePath) {
+                    titleWrap.createSpan({ cls: "wop-instanote-badge is-current", text: "Open" });
+                } else if (opt.isSameFolder) {
+                    titleWrap.createSpan({ cls: "wop-instanote-badge", text: "Here" });
+                }
+
+                if (opt.subtitle) {
+                    row.createDiv({ cls: "wop-instanote-result-path", text: opt.subtitle });
+                }
 
                 row.addEventListener("mousedown", (evt) => {
                     evt.preventDefault();
-                    void openSelectedFile(entry.file);
+                    if (opt.file) {
+                        void openSelectedFile(opt.file);
+                    }
                 });
             });
 
             resultsEl.classList.add("is-open");
+        };
+
+        const showSameFolderNotes = (): void => {
+            const siblings = this.plugin.app.vault
+                .getMarkdownFiles()
+                .filter((f) => folderPathOfFile(f) === activeFolderPath)
+                .sort((a, b) => b.stat.mtime - a.stat.mtime)
+                .slice(0, MAX_SIBLING_RESULTS);
+
+            const options: OmnibarOption[] = siblings.map((file) => ({
+                kind: "file",
+                file,
+                title: file.basename,
+                subtitle: moment(file.stat.mtime).fromNow(),
+            }));
+
+            options.push({
+                kind: "create",
+                title: `+ New note in ${shortFolderLabel(activeFolderPath)}`,
+                subtitle: activeFolderPath || "(Vault root)",
+                createFolder: activeFolderPath,
+            });
+
+            renderOptionList(
+                options,
+                `Notes in ${activeFolderPath || "(Vault root)"} (${siblings.length})`,
+            );
+        };
+
+        const renderSearchResults = (): void => {
+            const query = inputEl.value.trim();
+            if (!query) {
+                showSameFolderNotes();
+                return;
+            }
+
+            const fuzzy = prepareFuzzySearch(query);
+            const files = this.plugin.app.vault.getMarkdownFiles();
+            const scored: Array<{ file: TFile; result: SearchResult; sameFolder: boolean }> = [];
+
+            for (const file of files) {
+                const match = fuzzy(file.basename) ?? fuzzy(file.path);
+                if (match) {
+                    scored.push({
+                        file,
+                        result: match,
+                        sameFolder: folderPathOfFile(file) === activeFolderPath,
+                    });
+                }
+            }
+
+            // Boost notes in the current folder so local navigation is effortless.
+            scored.sort((a, b) => {
+                if (a.sameFolder !== b.sameFolder) {
+                    return a.sameFolder ? -1 : 1;
+                }
+                return b.result.score - a.result.score;
+            });
+
+            const options: OmnibarOption[] = scored.slice(0, MAX_SEARCH_RESULTS).map((entry) => ({
+                kind: "file",
+                file: entry.file,
+                title: entry.file.basename,
+                subtitle: entry.sameFolder ? "" : shortFolderLabel(folderPathOfFile(entry.file)),
+                isSameFolder: entry.sameFolder,
+                match: entry.result,
+            }));
+
+            const target = parseCreateTarget(query);
+            options.push({
+                kind: "create",
+                title: `+ Create "${target.title || "Untitled"}"`,
+                subtitle: `in ${target.folder || "(Vault root)"}`,
+                createFolder: target.folder,
+                createTitle: target.title,
+            });
+
+            renderOptionList(options);
         };
 
         const highlightSelectedRow = (): void => {
@@ -401,18 +593,53 @@ export class InstaNoteModule {
             });
         };
 
-        inputEl.addEventListener("input", renderSuggestions);
+        folderBtn.addEventListener("click", () => {
+            new VaultFolderSuggestModal(this.plugin.app, (chosenFolder) => {
+                updateFolderChip(chosenFolder);
+                showSameFolderNotes();
+                inputEl.focus();
+            }).open();
+        });
+
+        newNoteBtn.addEventListener("click", () => {
+            hideResults();
+            void this.createAndOpenNote(leaf, activeFolderPath).then((created) => {
+                if (created) {
+                    updateFolderChip(folderPathOfFile(created));
+                }
+            });
+        });
+
+        siblingsBtn.addEventListener("click", () => {
+            if (resultsEl.classList.contains("is-open") && !inputEl.value.trim()) {
+                hideResults();
+                return;
+            }
+            inputEl.value = "";
+            inputEl.focus();
+            showSameFolderNotes();
+        });
+
+        inputEl.addEventListener("focus", () => {
+            if (!inputEl.value.trim()) {
+                showSameFolderNotes();
+            } else {
+                renderSearchResults();
+            }
+        });
+
+        inputEl.addEventListener("input", renderSearchResults);
 
         inputEl.addEventListener("keydown", (evt) => {
-            if (evt.key === "ArrowDown" && currentMatches.length > 0) {
+            if (evt.key === "ArrowDown" && currentOptions.length > 0) {
                 evt.preventDefault();
-                selectedIndex = (selectedIndex + 1) % currentMatches.length;
+                selectedIndex = (selectedIndex + 1) % currentOptions.length;
                 highlightSelectedRow();
                 return;
             }
-            if (evt.key === "ArrowUp" && currentMatches.length > 0) {
+            if (evt.key === "ArrowUp" && currentOptions.length > 0) {
                 evt.preventDefault();
-                selectedIndex = (selectedIndex - 1 + currentMatches.length) % currentMatches.length;
+                selectedIndex = (selectedIndex - 1 + currentOptions.length) % currentOptions.length;
                 highlightSelectedRow();
                 return;
             }
@@ -424,19 +651,42 @@ export class InstaNoteModule {
             if (evt.key === "Enter") {
                 evt.preventDefault();
                 const query = inputEl.value.trim();
-                const chosen = currentMatches[selectedIndex];
-                if (query && chosen) {
+
+                // Shift+Enter or empty input always creates a new note in the target/current folder.
+                if (evt.shiftKey || !query) {
+                    const target = parseCreateTarget(query);
+                    hideResults();
+                    inputEl.value = "";
+                    void this.createAndOpenNote(leaf, target.folder, target.title).then((created) => {
+                        if (created) {
+                            updateFolderChip(folderPathOfFile(created));
+                        }
+                    });
+                    return;
+                }
+
+                const chosen = currentOptions[selectedIndex];
+                if (chosen?.kind === "file" && chosen.file) {
                     void openSelectedFile(chosen.file);
                     return;
                 }
+
+                const target =
+                    chosen?.kind === "create"
+                        ? { folder: chosen.createFolder ?? activeFolderPath, title: chosen.createTitle }
+                        : parseCreateTarget(query);
                 hideResults();
                 inputEl.value = "";
-                void this.createAndOpenNote(leaf, query || undefined);
+                void this.createAndOpenNote(leaf, target.folder, target.title).then((created) => {
+                    if (created) {
+                        updateFolderChip(folderPathOfFile(created));
+                    }
+                });
             }
         });
 
         inputEl.addEventListener("blur", () => {
-            window.setTimeout(hideResults, 120);
+            window.setTimeout(hideResults, 140);
         });
 
         if (focusOmnibar) {
@@ -464,12 +714,36 @@ export class InstaNoteModule {
         }
     }
 
-    private async createAndOpenNote(leaf: WorkspaceLeaf, customTitle?: string): Promise<void> {
-        const cfg = this.plugin.settings.instaNote;
-        const folderPath = cfg.defaultFolder ? normalizePath(cfg.defaultFolder) : "";
+    private async ensureFolderPath(folderPath: string): Promise<boolean> {
+        if (!folderPath) {
+            return true;
+        }
+        const segments = folderPath.split("/").filter(Boolean);
+        let current = "";
+        for (const seg of segments) {
+            current = current ? `${current}/${seg}` : seg;
+            const existing = this.plugin.app.vault.getAbstractFileByPath(current);
+            if (!existing) {
+                await this.plugin.app.vault.createFolder(current);
+            } else if (!(existing instanceof TFolder)) {
+                new Notice(`Cannot create folder '${folderPath}' because '${current}' is a file.`);
+                return false;
+            }
+        }
+        return true;
+    }
 
-        if (folderPath && !this.plugin.app.vault.getAbstractFileByPath(folderPath)) {
-            await this.plugin.app.vault.createFolder(folderPath);
+    private async createAndOpenNote(
+        leaf: WorkspaceLeaf,
+        targetFolder: string,
+        customTitle?: string,
+    ): Promise<TFile | null> {
+        const cfg = this.plugin.settings.instaNote;
+        const folderPath = targetFolder ? normalizePath(targetFolder).replace(/^\/+|\/+$/g, "") : "";
+        const normalizedFolder = folderPath === "/" ? "" : folderPath;
+
+        if (!(await this.ensureFolderPath(normalizedFolder))) {
+            return null;
         }
 
         const stamp = moment().format("YYYY-MM-DD HH-mm-ss");
@@ -478,7 +752,7 @@ export class InstaNoteModule {
             .trim();
 
         const buildPath = (name: string): string =>
-            folderPath ? normalizePath(`${folderPath}/${name}.md`) : normalizePath(`${name}.md`);
+            normalizedFolder ? normalizePath(`${normalizedFolder}/${name}.md`) : normalizePath(`${name}.md`);
 
         let targetPath = buildPath(safeBase);
         let suffix = 1;
@@ -492,5 +766,6 @@ export class InstaNoteModule {
         if (cfg.restoreLastTab) {
             this.rememberOpenedFile(created);
         }
+        return created;
     }
 }

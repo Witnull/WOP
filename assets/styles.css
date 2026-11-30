@@ -701,3 +701,75 @@
     text-decoration: underline;
     text-underline-offset: 3px;
 }
+
+
+/* ===== Insta Note Fast Folder Chip & Sibling Switcher ===== */
+.wop-instanote-folder-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    max-width: 120px;
+    padding: 3px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--background-modifier-border);
+    background: var(--background-primary);
+    color: var(--text-normal);
+    font-size: var(--font-ui-smaller);
+    font-weight: 500;
+    cursor: pointer;
+    flex-shrink: 0;
+}
+
+.wop-instanote-folder-chip:hover {
+    border-color: var(--interactive-accent);
+    background: var(--background-modifier-hover);
+}
+
+.wop-instanote-folder-label {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.wop-instanote-section-label {
+    padding: 5px 10px 4px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-muted);
+    border-bottom: 1px solid var(--background-modifier-border);
+    background: var(--background-secondary);
+}
+
+.wop-instanote-result-title-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+}
+
+.wop-instanote-badge {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 1px 5px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--interactive-accent) 22%, transparent);
+    color: var(--text-normal);
+    flex-shrink: 0;
+}
+
+.wop-instanote-badge.is-current {
+    background: rgba(16, 185, 129, 0.24);
+    color: #34d399;
+}
+
+.wop-instanote-result-item.is-create {
+    border-top: 1px solid var(--background-modifier-border);
+    font-weight: 500;
+}
+
+.wop-instanote-empty-row {
+    padding: 10px 12px;
+    font-size: var(--font-ui-smaller);
+    color: var(--text-muted);
+    text-align: center;
+}
