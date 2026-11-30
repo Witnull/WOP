@@ -2,7 +2,10 @@ import { Setting } from "obsidian";
 
 export interface InstaNoteSettings {
     enabled: boolean;
-    inboxFolder: string;
+    defaultFolder: string;
+    defaultOpenPage: string;
+    restoreLastTab: boolean;
+    lastOpenedNotePath: string;
     filenamePrefix: string;
     popoutWidth: number;
     popoutHeight: number;
@@ -13,7 +16,10 @@ export interface InstaNoteSettings {
 
 export const DEFAULT_INSTA_NOTE_SETTINGS: InstaNoteSettings = {
     enabled: true,
-    inboxFolder: "Inbox",
+    defaultFolder: "",
+    defaultOpenPage: "",
+    restoreLastTab: true,
+    lastOpenedNotePath: "",
     filenamePrefix: "Untitled",
     popoutWidth: 480,
     popoutHeight: 600,
@@ -33,20 +39,27 @@ function clamp(value: number, min: number, max: number): number {
     return Math.max(min, Math.min(max, value));
 }
 
+function cleanVaultPath(raw: unknown): string {
+    return String(raw ?? "")
+        .trim()
+        .replace(/\\/g, "/")
+        .replace(/^\/+|\/+$/g, "");
+}
+
 export function normalizeInstaNoteSettings(
     data: Partial<InstaNoteSettings> | null | undefined,
 ): InstaNoteSettings {
     const rawW = Number(data?.popoutWidth);
     const rawH = Number(data?.popoutHeight);
     const rawOpacity = Number(data?.opacity);
-    const folder = String(data?.inboxFolder ?? DEFAULT_INSTA_NOTE_SETTINGS.inboxFolder)
-        .trim()
-        .replace(/^\/+|\/+$/g, "");
     const prefix = String(data?.filenamePrefix ?? DEFAULT_INSTA_NOTE_SETTINGS.filenamePrefix).trim();
 
     return {
         enabled: data?.enabled ?? DEFAULT_INSTA_NOTE_SETTINGS.enabled,
-        inboxFolder: folder || DEFAULT_INSTA_NOTE_SETTINGS.inboxFolder,
+        defaultFolder: cleanVaultPath(data?.defaultFolder),
+        defaultOpenPage: cleanVaultPath(data?.defaultOpenPage),
+        restoreLastTab: data?.restoreLastTab ?? DEFAULT_INSTA_NOTE_SETTINGS.restoreLastTab,
+        lastOpenedNotePath: cleanVaultPath(data?.lastOpenedNotePath),
         filenamePrefix: prefix || DEFAULT_INSTA_NOTE_SETTINGS.filenamePrefix,
         popoutWidth: Number.isFinite(rawW)
             ? clamp(Math.round(rawW), 280, 2400)
@@ -70,30 +83,55 @@ export class InstaNoteSettingsRenderer {
     }
 
     render(containerEl: HTMLElement): void {
+        const cfg = this.plugin.settings.instaNote;
+
         new Setting(containerEl)
             .setName("Enable insta note")
             .setDesc("Register Insta Note in the floating assistant dot and Command Palette.")
             .addToggle((toggle) =>
-                toggle.setValue(this.plugin.settings.instaNote.enabled).onChange(async (value) => {
-                    this.plugin.settings.instaNote.enabled = value;
+                toggle.setValue(cfg.enabled).onChange(async (value) => {
+                    cfg.enabled = value;
                     await this.plugin.saveSettings();
                 }),
             );
 
         new Setting(containerEl)
-            .setName("Inbox folder")
-            .setDesc("Vault folder where new timestamped Insta Notes are created.")
+            .setName("Default folder")
+            .setDesc("Vault folder where newly created Insta Notes are saved. Leave empty for vault root.")
             .addText((text) => {
                 text.inputEl.addClass("wop-responsive-input");
                 return text
-                    .setPlaceholder("Inbox")
-                    .setValue(this.plugin.settings.instaNote.inboxFolder)
+                    .setPlaceholder("Leave empty for vault root")
+                    .setValue(cfg.defaultFolder)
                     .onChange(async (value) => {
-                        this.plugin.settings.instaNote.inboxFolder =
-                            value.trim().replace(/^\/+|\/+$/g, "") || "Inbox";
+                        cfg.defaultFolder = cleanVaultPath(value);
                         await this.plugin.saveSettings();
                     });
             });
+
+        new Setting(containerEl)
+            .setName("Default open page")
+            .setDesc("Optional note path or name to open automatically when Insta Note launches (e.g. Scratchpad.md).")
+            .addText((text) => {
+                text.inputEl.addClass("wop-responsive-input");
+                return text
+                    .setPlaceholder("Optional (e.g. Notes/Scratchpad.md)")
+                    .setValue(cfg.defaultOpenPage)
+                    .onChange(async (value) => {
+                        cfg.defaultOpenPage = cleanVaultPath(value);
+                        await this.plugin.saveSettings();
+                    });
+            });
+
+        new Setting(containerEl)
+            .setName("Restore last opened tab")
+            .setDesc("Remember the last note opened in Insta Note and reopen it automatically next time.")
+            .addToggle((toggle) =>
+                toggle.setValue(cfg.restoreLastTab).onChange(async (value) => {
+                    cfg.restoreLastTab = value;
+                    await this.plugin.saveSettings();
+                }),
+            );
 
         new Setting(containerEl)
             .setName("New note prefix")
@@ -102,9 +140,9 @@ export class InstaNoteSettingsRenderer {
                 text.inputEl.addClass("wop-responsive-input");
                 return text
                     .setPlaceholder("Untitled")
-                    .setValue(this.plugin.settings.instaNote.filenamePrefix)
+                    .setValue(cfg.filenamePrefix)
                     .onChange(async (value) => {
-                        this.plugin.settings.instaNote.filenamePrefix = value.trim() || "Untitled";
+                        cfg.filenamePrefix = value.trim() || "Untitled";
                         await this.plugin.saveSettings();
                     });
             });
@@ -115,10 +153,10 @@ export class InstaNoteSettingsRenderer {
             .addSlider((slider) =>
                 slider
                     .setLimits(0.3, 1, 0.05)
-                    .setValue(this.plugin.settings.instaNote.opacity)
+                    .setValue(cfg.opacity)
                     .setDynamicTooltip()
                     .onChange(async (value) => {
-                        this.plugin.settings.instaNote.opacity = value;
+                        cfg.opacity = value;
                         await this.plugin.saveSettings();
                     }),
             );
@@ -127,8 +165,8 @@ export class InstaNoteSettingsRenderer {
             .setName("Keep popout always on top")
             .setDesc("Float the Insta Note popout above other applications by default.")
             .addToggle((toggle) =>
-                toggle.setValue(this.plugin.settings.instaNote.alwaysOnTop).onChange(async (value) => {
-                    this.plugin.settings.instaNote.alwaysOnTop = value;
+                toggle.setValue(cfg.alwaysOnTop).onChange(async (value) => {
+                    cfg.alwaysOnTop = value;
                     await this.plugin.saveSettings();
                 }),
             );
@@ -137,42 +175,48 @@ export class InstaNoteSettingsRenderer {
             .setName("Remember resized window dimensions")
             .setDesc("Save width and height automatically whenever you freely resize the Insta Note popout.")
             .addToggle((toggle) =>
-                toggle.setValue(this.plugin.settings.instaNote.rememberSize).onChange(async (value) => {
-                    this.plugin.settings.instaNote.rememberSize = value;
+                toggle.setValue(cfg.rememberSize).onChange(async (value) => {
+                    cfg.rememberSize = value;
                     await this.plugin.saveSettings();
                 }),
             );
 
         new Setting(containerEl)
             .setName("Default popout width (px)")
-            .addText((text) =>
-                text
-                    .setPlaceholder("480")
-                    .setValue(String(this.plugin.settings.instaNote.popoutWidth))
+            .addText((text) => {
+                text.setPlaceholder("480")
+                    .setValue(String(cfg.popoutWidth))
                     .onChange(async (value) => {
-                        const parsed = normalizeInstaNoteSettings({
-                            ...this.plugin.settings.instaNote,
-                            popoutWidth: Number(value),
-                        });
-                        this.plugin.settings.instaNote.popoutWidth = parsed.popoutWidth;
+                        if (!value.trim()) {
+                            return;
+                        }
+                        const parsed = normalizeInstaNoteSettings({ ...cfg, popoutWidth: Number(value) });
+                        cfg.popoutWidth = parsed.popoutWidth;
                         await this.plugin.saveSettings();
-                    }),
-            );
+                    });
+                text.inputEl.addEventListener("blur", () => {
+                    text.setValue(String(cfg.popoutWidth));
+                });
+                return text;
+            });
 
         new Setting(containerEl)
             .setName("Default popout height (px)")
-            .addText((text) =>
-                text
-                    .setPlaceholder("600")
-                    .setValue(String(this.plugin.settings.instaNote.popoutHeight))
+            .addText((text) => {
+                text.setPlaceholder("600")
+                    .setValue(String(cfg.popoutHeight))
                     .onChange(async (value) => {
-                        const parsed = normalizeInstaNoteSettings({
-                            ...this.plugin.settings.instaNote,
-                            popoutHeight: Number(value),
-                        });
-                        this.plugin.settings.instaNote.popoutHeight = parsed.popoutHeight;
+                        if (!value.trim()) {
+                            return;
+                        }
+                        const parsed = normalizeInstaNoteSettings({ ...cfg, popoutHeight: Number(value) });
+                        cfg.popoutHeight = parsed.popoutHeight;
                         await this.plugin.saveSettings();
-                    }),
-            );
+                    });
+                text.inputEl.addEventListener("blur", () => {
+                    text.setValue(String(cfg.popoutHeight));
+                });
+                return text;
+            });
     }
 }

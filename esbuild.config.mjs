@@ -2,7 +2,7 @@ import esbuild from "esbuild";
 import process from "process";
 import { builtinModules } from 'node:module';
 import { copyFile, mkdir } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { join, resolve } from "node:path";
 
 const banner =
 	`/*
@@ -20,9 +20,9 @@ async function copyAssets() {
 	await mkdir(buildDir, { recursive: true });
 	await Promise.all(
 		assetsToCopy.map(async (file) => {
-			const src = file;
+			const src = join("assets", file);
 			const dest = join(buildDir, file);
-            if (dirname(dest) !== ".") await copyFile(src, dest);
+			if (resolve(src) !== resolve(dest)) await copyFile(src, dest);
 		})
 	);
 }
@@ -55,13 +55,19 @@ const context = await esbuild.context({
 	treeShaking: true,
 	outfile: join(buildDir, "main.js"),
 	minify: prod,
+	plugins: [{
+		name: "copy-release-assets",
+		setup(build) {
+			build.onEnd(async (result) => {
+				if (result.errors.length === 0) await copyAssets();
+			});
+		},
+	}],
 });
 
 if (prod) {
 	await context.rebuild();
-	await copyAssets();
 	process.exit(0);
 } else {
 	await context.watch();
-	//await copyAssets();
 }

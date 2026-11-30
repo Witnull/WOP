@@ -83,7 +83,7 @@ export class TranscribeModule {
     }
 
     destroy(): void {
-        this.runner.killAll();
+        void this.runner.killAll();
         this.plugin.assistantDot?.unregisterMode("transcribe");
         this.plugin.app.workspace.detachLeavesOfType(VIEW_TYPE_TRANSCRIPT_REVIEW);
         this.pairedLeavesByNotePath.clear();
@@ -205,19 +205,15 @@ export class TranscribeModule {
         job.unread = false;
         this.syncDotActivity();
 
-        // 1. Bring main Obsidian window to foreground on Windows/macOS/Linux.
         focusMainObsidianWindow();
 
-        // 2. Create or reuse the synthesis note in the configured folder.
         const noteFile = await this.ensureSynthesisNote(job);
         job.notePath = noteFile.path;
 
-        // 3. Left Pane: native MarkdownView leaf.
         const leftLeaf = this.plugin.app.workspace.getLeaf("tab");
         await leftLeaf.openFile(noteFile, { active: true });
         this.pairedLeavesByNotePath.set(noteFile.path, leftLeaf);
 
-        // 4. Right Pane: vertical split running our custom Ephemeral Highlight Viewer.
         const rightLeaf = this.plugin.app.workspace.getLeaf("split", "vertical");
         await rightLeaf.setViewState({
             type: VIEW_TYPE_TRANSCRIPT_REVIEW,
@@ -240,23 +236,25 @@ export class TranscribeModule {
         }
 
         const cfg = this.plugin.settings.transcribe;
-        const folderPath = normalizePath(cfg.targetFolder);
+        const folderPath = cfg.targetFolder ? normalizePath(cfg.targetFolder) : "";
         if (folderPath && !this.plugin.app.vault.getAbstractFileByPath(folderPath)) {
             await this.plugin.app.vault.createFolder(folderPath);
         }
 
         const safeTitle = job.title.replace(/[\\/:*?"<>|]+/g, "-").trim().slice(0, 80) || "Transcript";
         const dateStamp = moment().format("YYYY-MM-DD");
-        let targetPath = normalizePath(`${folderPath}/${dateStamp} ${safeTitle}.md`);
+        const buildPath = (name: string): string =>
+            folderPath ? normalizePath(`${folderPath}/${name}.md`) : normalizePath(`${name}.md`);
+
+        let targetPath = buildPath(`${dateStamp} ${safeTitle}`);
         let suffix = 1;
         while (this.plugin.app.vault.getAbstractFileByPath(targetPath)) {
-            targetPath = normalizePath(`${folderPath}/${dateStamp} ${safeTitle} (${suffix}).md`);
+            targetPath = buildPath(`${dateStamp} ${safeTitle} (${suffix})`);
             suffix += 1;
         }
 
         const created = await this.plugin.app.vault.create(targetPath, "\n## Synthesis\n\n");
 
-        // Reuse Obsidian's built-in frontmatter manager for clean YAML serialization.
         await this.plugin.app.fileManager.processFrontMatter(created, (fm: Record<string, unknown>) => {
             fm.source = job.url;
             fm.created = moment().format("YYYY-MM-DD HH:mm");
@@ -274,7 +272,6 @@ export class TranscribeModule {
             return cached;
         }
 
-        // Fallback: search open MarkdownView leaves for this note.
         for (const leaf of this.plugin.app.workspace.getLeavesOfType("markdown")) {
             if (leaf.view instanceof MarkdownView && leaf.view.file?.path === notePath) {
                 this.pairedLeavesByNotePath.set(notePath, leaf);

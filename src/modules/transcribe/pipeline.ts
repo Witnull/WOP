@@ -18,6 +18,11 @@ export interface PipelineResult {
     segments: TranscriptSegment[];
 }
 
+export interface ExecutableTestResult {
+    ok: boolean;
+    message: string;
+}
+
 export function formatTimestamp(seconds: number): string {
     const safe = Math.max(0, Math.floor(seconds));
     const hrs = Math.floor(safe / 3600);
@@ -28,7 +33,6 @@ export function formatTimestamp(seconds: number): string {
 }
 
 function parseWhisperTimeToSec(raw: string): number {
-    // Handles "00:04:22,150" or "00:04:22.150"
     const clean = raw.trim().replace(",", ".");
     const parts = clean.split(":").map(Number);
     if (parts.length === 3 && parts.every((n) => Number.isFinite(n))) {
@@ -48,7 +52,6 @@ export function parseHighlightedIds(rawText: string): Set<number> {
         return ids;
     }
 
-    // Attempt direct JSON parse first.
     const tryParseArray = (candidate: string): boolean => {
         try {
             const parsed: unknown = JSON.parse(candidate);
@@ -71,7 +74,6 @@ export function parseHighlightedIds(rawText: string): Set<number> {
         return ids;
     }
 
-    // Extract first JSON integer array inside markdown fences or prose.
     const arrayMatch = trimmed.match(/\[\s*\d+(?:\s*,\s*\d+)*\s*\]/);
     if (arrayMatch && tryParseArray(arrayMatch[0])) {
         return ids;
@@ -80,18 +82,274 @@ export function parseHighlightedIds(rawText: string): Set<number> {
     return ids;
 }
 
+/**
+ * Forcefully terminates a spawned process AND its entire child tree (critical on Windows
+ * to release CUDA VRAM held by llama-server / whisper-cli / Python faster-whisper).
+ */
+export function killProcessTree(child: ChildProcess | null | undefined): Promise<void> {
+    if (!child || child.killed || child.exitCode !== null) {
+        return Promise.resolve();
+    }
+
+    return new Promise((resolve) => {
+        const pid = child.pid;
+        if (!pid) {
+            try {
+                child.kill();
+            } catch {
+                // Ignore.
+            }
+            resolve();
+            return;
+        }
+
+        if (process.platform === "win32") {
+            const killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true });
+            killer.on("error", () => {
+                try {
+                    child.kill("SIGKILL");
+                } catch {
+                    // Ignore.
+                }
+                resolve();
+            });
+            killer.on("close", () => resolve());
+            return;
+        }
+
+        try {
+            child.kill("SIGTERM");
+        } catch {
+            resolve();
+            return;
+        }
+
+        const timer = setTimeout(() => {
+            if (child.exitCode === null) {
+                try {
+                    child.kill("SIGKILL");
+                } catch {
+                    // Ignore.
+                }
+            }
+            resolve();
+        }, 1200);
+
+        child.once("exit", () => {
+            clearTimeout(timer);
+            resolve();
+        });
+    });
+}
+
+function runQuickCommand(command: string, args: string[], timeoutMs = 15000): Promise<{ code: number | null; stdout: string; stderr: string }> {
+    return new Promise((resolve, reject) => {
+        const child = spawn(command, args, { windowsHide: true });
+        let stdout = "";
+        let stderr = "";
+        let settled = false;
+
+        const timer = setTimeout(() => {
+            if (!settled) {
+                settled = true;
+                void killProcessTree(child);
+                reject(new Error(`Timed out running ${command}`));
+            }
+        }, timeoutMs);
+
+        child.stdout.on("data", (chunk: Buffer) => {
+            stdout += chunk.toString("utf8");
+        });
+        child.stderr.on("data", (chunk: Buffer) => {
+            stderr += chunk.toString("utf8");
+        });
+        child.on("error", (err) => {
+            if (!settled) {
+                settled = true;
+                clearTimeout(timer);
+                reject(err);
+            }
+        });
+        child.on("close", (code) => {
+            if (!settled) {
+                settled = true;
+                clearTimeout(timer);
+                resolve({ code, stdout, stderr });
+            }
+        });
+    });
+}
+
+async function fileExists(filePath: string): Promise<boolean> {
+    if (!filePath.trim()) {
+        return false;
+    }
+    try {
+        await fs.access(filePath);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+export async function testYtDlp(settings: TranscribeSettings): Promise<ExecutableTestResult> {
+    const res = await runQuickCommand(settings.ytDlpPath, ["--version"]);
+    if (res.code !== 0) {
+        return { ok: false, message: `yt-dlp failed: ${res.stderr.trim() || `exit ${String(res.code)}`}` };
+    }
+    const ytVer = res.stdout.trim().split(/\r?\n/)[0] ?? "unknown";
+
+    try {
+        const ff = await runQuickCommand("ffmpeg", ["-version"]);
+        const ffLine = ff.stdout.trim().split(/\r?\n/)[0] ?? "found";
+        if (ff.code === 0) {
+            return { ok: true, message: `yt-dlp ${ytVer} + ${ffLine.slice(0, 48)}` };
+        }
+    } catch {
+        // ffmpeg check optional for faster-whisper, required for whisper.cpp WAV conversion.
+    }
+
+    return {
+        ok: true,
+        message: `yt-dlp ${ytVer} OK (warning: ffmpeg not found in PATH — needed for WAV conversion).`,
+    };
+}
+
+export async function testWhisperCli(settings: TranscribeSettings): Promise<ExecutableTestResult> {
+    if (!settings.whisperCliPath) {
+        return { ok: false, message: "whisper-cli path is empty." };
+    }
+    const res = await runQuickCommand(settings.whisperCliPath, ["--help"]);
+    if (res.code !== 0 && !res.stdout.includes("usage") && !res.stderr.includes("usage")) {
+        return { ok: false, message: `whisper-cli failed: ${res.stderr.trim() || `exit ${String(res.code)}`}` };
+    }
+    if (!settings.whisperModelPath) {
+        return { ok: false, message: "whisper-cli OK, but model path is empty." };
+    }
+    if (!(await fileExists(settings.whisperModelPath))) {
+        return { ok: false, message: `Model file not found: ${settings.whisperModelPath}` };
+    }
+    return { ok: true, message: `whisper-cli & model (${path.basename(settings.whisperModelPath)}) ready.` };
+}
+
+export async function testWhisperServer(settings: TranscribeSettings): Promise<ExecutableTestResult> {
+    const target = settings.whisperServerUrl.trim();
+    if (!target) {
+        return { ok: false, message: "whisper-server URL is empty." };
+    }
+    const origin = new URL(target).origin;
+    const res = await requestUrl({ url: `${origin}/`, method: "GET", throw: false });
+    if (res.status >= 200 && res.status < 500) {
+        return { ok: true, message: `whisper-server reachable at ${origin} (HTTP ${res.status}).` };
+    }
+    return { ok: false, message: `whisper-server unreachable at ${origin} (HTTP ${res.status}).` };
+}
+
+export async function testFasterWhisper(settings: TranscribeSettings): Promise<ExecutableTestResult> {
+    const checkScript = [
+        "import faster_whisper, ctranslate2",
+        "cuda = ctranslate2.get_cuda_device_count()",
+        "print(f'faster-whisper {faster_whisper.__version__}, CUDA GPUs: {cuda}')",
+    ].join("; ");
+
+    const res = await runQuickCommand(settings.fasterWhisperPythonPath, ["-c", checkScript], 20000);
+    if (res.code !== 0) {
+        return { ok: false, message: res.stderr.trim().slice(-240) || `Python exited with ${String(res.code)}` };
+    }
+    return { ok: true, message: res.stdout.trim() || "faster-whisper OK." };
+}
+
+export async function testLlamaServer(settings: TranscribeSettings): Promise<ExecutableTestResult> {
+    const checks: string[] = [];
+
+    if (settings.llamaServerAutoManage) {
+        if (!settings.llamaServerPath) {
+            return { ok: false, message: "llama-server executable path is empty." };
+        }
+        const ver = await runQuickCommand(settings.llamaServerPath, ["--version"]);
+        if (ver.code !== 0) {
+            return { ok: false, message: `llama-server failed: ${ver.stderr.trim() || `exit ${String(ver.code)}`}` };
+        }
+        checks.push("llama-server binary OK");
+
+        if (!(await fileExists(settings.llamaModelPath))) {
+            return { ok: false, message: `Main GGUF model not found: ${settings.llamaModelPath || "(empty)"}` };
+        }
+        checks.push(`model=${path.basename(settings.llamaModelPath)}`);
+
+        if (settings.llamaMtpMode === "separate") {
+            if (!(await fileExists(settings.llamaMtpModelPath))) {
+                return {
+                    ok: false,
+                    message: `Separate MTP GGUF not found: ${settings.llamaMtpModelPath || "(empty)"}`,
+                };
+            }
+            checks.push(`MTP=${path.basename(settings.llamaMtpModelPath)} (n-max ${settings.llamaMtpMax})`);
+        } else if (settings.llamaMtpMode === "builtin") {
+            checks.push(`built-in MTP (n-max ${settings.llamaMtpMax})`);
+        }
+        return { ok: true, message: checks.join(" • ") };
+    }
+
+    const endpoint = `${settings.llamaServerUrl.replace(/\/+$/, "")}/health`;
+    const res = await requestUrl({ url: endpoint, method: "GET", throw: false });
+    if (res.status === 200) {
+        return { ok: true, message: `External llama-server healthy at ${settings.llamaServerUrl}.` };
+    }
+    return { ok: false, message: `llama-server health check failed (HTTP ${res.status}) at ${endpoint}.` };
+}
+
+export async function testLlamaCli(settings: TranscribeSettings): Promise<ExecutableTestResult> {
+    if (!settings.llamaCliPath) {
+        return { ok: false, message: "llama-cli executable path is empty." };
+    }
+    const ver = await runQuickCommand(settings.llamaCliPath, ["--version"]);
+    if (ver.code !== 0) {
+        return { ok: false, message: `llama-cli failed: ${ver.stderr.trim() || `exit ${String(ver.code)}`}` };
+    }
+    if (!(await fileExists(settings.llamaModelPath))) {
+        return { ok: false, message: `Main GGUF model not found: ${settings.llamaModelPath || "(empty)"}` };
+    }
+    return { ok: true, message: `llama-cli & model (${path.basename(settings.llamaModelPath)}) ready.` };
+}
+
+function buildLlamaServerArgs(settings: TranscribeSettings, host: string, port: string): string[] {
+    const args = [
+        "-m",
+        settings.llamaModelPath,
+        "--host",
+        host,
+        "--port",
+        port,
+        "-ngl",
+        String(settings.llamaNgl),
+        "-c",
+        String(settings.llamaContextSize),
+        "-t",
+        String(settings.llamaThreads),
+    ];
+
+    if (settings.llamaFlashAttn) {
+        args.push("-fa", "on");
+    }
+
+    // Handle both built-in MTP (same GGUF) and separate MTP/draft GGUF with n-max.
+    if (settings.llamaMtpMode === "separate" && settings.llamaMtpModelPath) {
+        args.push("-md", settings.llamaMtpModelPath, "-ngld", String(settings.llamaNgl), "--draft-max", String(settings.llamaMtpMax));
+    } else if (settings.llamaMtpMode === "builtin") {
+        args.push("--draft-max", String(settings.llamaMtpMax));
+    }
+
+    return args;
+}
+
 export class TranscribePipelineRunner {
     private readonly activeProcesses = new Set<ChildProcess>();
 
-    killAll(): void {
-        this.activeProcesses.forEach((proc) => {
-            try {
-                proc.kill();
-            } catch {
-                // Ignore already exited processes.
-            }
-        });
+    async killAll(): Promise<void> {
+        const procs = Array.from(this.activeProcesses);
         this.activeProcesses.clear();
+        await Promise.all(procs.map((proc) => killProcessTree(proc)));
     }
 
     async runJob(
@@ -174,6 +432,7 @@ export class TranscribePipelineRunner {
 
             child.on("error", (err) => {
                 this.activeProcesses.delete(child);
+                void killProcessTree(child);
                 reject(err);
             });
 
@@ -185,11 +444,13 @@ export class TranscribePipelineRunner {
                 if (stderrBuf && options.onStderrLine) {
                     options.onStderrLine(stderrBuf);
                 }
-                if (code === 0) {
-                    resolve({ stdout, stderr });
-                } else {
-                    reject(new Error(`${command} exited with code ${String(code)}: ${stderr.slice(-400)}`));
-                }
+                void killProcessTree(child).finally(() => {
+                    if (code === 0) {
+                        resolve({ stdout, stderr });
+                    } else {
+                        reject(new Error(`${command} exited with code ${String(code)}: ${stderr.slice(-400)}`));
+                    }
+                });
             });
         });
     }
@@ -207,7 +468,7 @@ export class TranscribePipelineRunner {
                 return firstLine;
             }
         } catch {
-            // Fallback to URL-derived title if metadata fetch fails.
+            // Fallback to URL-derived title.
         }
         return url.replace(/^https?:\/\//i, "").slice(0, 64);
     }
@@ -218,7 +479,6 @@ export class TranscribePipelineRunner {
         settings: TranscribeSettings,
         onPercent: (pct: number) => void,
     ): Promise<string> {
-        // whisper.cpp binaries natively expect 16kHz mono WAV; faster-whisper reads opus directly.
         const useWav = settings.sttEngine !== "faster-whisper";
         const ext = useWav ? "wav" : "opus";
         const outTemplate = path.join(tempDir, `audio.%(ext)s`);
@@ -242,7 +502,15 @@ export class TranscribePipelineRunner {
         });
 
         const expectedPath = path.join(tempDir, `audio.${ext}`);
-        return expectedPath;
+        if (await fileExists(expectedPath)) {
+            return expectedPath;
+        }
+        const entries = await fs.readdir(tempDir);
+        const fallback = entries.find((name) => name.startsWith("audio."));
+        if (fallback) {
+            return path.join(tempDir, fallback);
+        }
+        throw new Error("yt-dlp did not produce an audio file.");
     }
 
     private async runStt(
@@ -285,7 +553,6 @@ export class TranscribePipelineRunner {
             args.push("-l", settings.whisperLanguage);
         }
 
-        // whisper-cli prints progress to stderr.
         await this.spawnTracked(settings.whisperCliPath, args, {
             onStderrLine: (line) => {
                 const match = line.match(/progress\s*=\s*(\d+)%/i);
@@ -424,17 +691,22 @@ export class TranscribePipelineRunner {
         settings: TranscribeSettings,
         onPercent: (pct: number) => void,
     ): Promise<TranscriptSegment[]> {
+        // Explicit GC + CUDA cache cleanup before exiting so zero VRAM lingers.
         const pyScript = [
-            "import json, sys",
+            "import gc, json, sys",
             "from faster_whisper import WhisperModel",
             "audio_path, model_name, compute_type, lang = sys.argv[1:5]",
             "model = WhisperModel(model_name, device='auto', compute_type=compute_type)",
-            "kw = {} if lang == 'auto' else {'language': lang}",
-            "segments, info = model.transcribe(audio_path, beam_size=5, **kw)",
-            "dur = float(getattr(info, 'duration', 0.0) or 0.0)",
-            "for seg in segments:",
-            "    pct = min(100.0, (seg.end / dur) * 100.0) if dur > 0 else 50.0",
-            "    print(json.dumps({'type':'seg','start':seg.start,'end':seg.end,'text':seg.text.strip(),'pct':pct}), flush=True)",
+            "try:",
+            "    kw = {} if lang == 'auto' else {'language': lang}",
+            "    segments, info = model.transcribe(audio_path, beam_size=5, **kw)",
+            "    dur = float(getattr(info, 'duration', 0.0) or 0.0)",
+            "    for seg in segments:",
+            "        pct = min(100.0, (seg.end / dur) * 100.0) if dur > 0 else 50.0",
+            "        print(json.dumps({'type':'seg','start':seg.start,'end':seg.end,'text':seg.text.strip(),'pct':pct}), flush=True)",
+            "finally:",
+            "    del model",
+            "    gc.collect()",
         ].join("\n");
 
         const segments: TranscriptSegment[] = [];
@@ -484,6 +756,62 @@ export class TranscribePipelineRunner {
         return segments;
     }
 
+    private async isLlamaServerHealthy(baseUrl: string): Promise<boolean> {
+        try {
+            const res = await requestUrl({
+                url: `${baseUrl.replace(/\/+$/, "")}/health`,
+                method: "GET",
+                throw: false,
+            });
+            return res.status === 200;
+        } catch {
+            return false;
+        }
+    }
+
+    private async startManagedLlamaServer(settings: TranscribeSettings): Promise<ChildProcess> {
+        if (!settings.llamaModelPath) {
+            throw new Error("Configure the main GGUF model path in WOP → Transcribe settings.");
+        }
+        if (settings.llamaMtpMode === "separate" && !settings.llamaMtpModelPath) {
+            throw new Error("Configure the separate MTP GGUF path in WOP → Transcribe settings.");
+        }
+
+        const parsed = new URL(settings.llamaServerUrl);
+        const host = parsed.hostname || "127.0.0.1";
+        const port = parsed.port || "8080";
+        const args = buildLlamaServerArgs(settings, host, port);
+
+        const serverProc = spawn(settings.llamaServerPath, args, { windowsHide: true });
+        this.activeProcesses.add(serverProc);
+
+        let stderrTail = "";
+        serverProc.stderr.on("data", (chunk: Buffer) => {
+            stderrTail = (stderrTail + chunk.toString("utf8")).slice(-600);
+        });
+
+        let exitedEarly = false;
+        serverProc.on("exit", () => {
+            exitedEarly = true;
+            this.activeProcesses.delete(serverProc);
+        });
+
+        const deadline = Date.now() + 90000;
+        while (Date.now() < deadline) {
+            if (exitedEarly) {
+                throw new Error(`llama-server exited during startup: ${stderrTail}`);
+            }
+            if (await this.isLlamaServerHealthy(settings.llamaServerUrl)) {
+                return serverProc;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 500));
+        }
+
+        await killProcessTree(serverProc);
+        this.activeProcesses.delete(serverProc);
+        throw new Error(`Timed out waiting for llama-server to become healthy: ${stderrTail}`);
+    }
+
     private async runHighlighting(
         segments: TranscriptSegment[],
         settings: TranscribeSettings,
@@ -494,36 +822,53 @@ export class TranscribePipelineRunner {
             return segments;
         }
 
-        const batchSize = Math.max(20, settings.highlightBatchSize);
-        const totalBatches = Math.ceil(segments.length / batchSize);
-        const highlightedIds = new Set<number>();
+        let managedServer: ChildProcess | null = null;
 
-        for (let b = 0; b < totalBatches; b++) {
-            const slice = segments.slice(b * batchSize, (b + 1) * batchSize);
-            const numberedBlock = slice.map((seg) => `${seg.id}: [${seg.timestamp}] ${seg.text}`).join("\n");
-            const fullPrompt = `${settings.highlightPrompt}\n\n${numberedBlock}\n\nJSON array:`;
-
-            let rawOutput = "";
-            try {
-                if (settings.llmMode === "llama-server") {
-                    rawOutput = await this.callLlamaServer(fullPrompt, settings);
-                } else {
-                    rawOutput = await this.callLlamaCli(fullPrompt, settings);
-                }
-            } catch {
-                // Keep non-highlighted transcript usable even if llama.cpp fails on a batch.
-                rawOutput = "[]";
+        try {
+            if (
+                settings.llmMode === "llama-server" &&
+                settings.llamaServerAutoManage &&
+                !(await this.isLlamaServerHealthy(settings.llamaServerUrl))
+            ) {
+                managedServer = await this.startManagedLlamaServer(settings);
             }
 
-            const batchIds = parseHighlightedIds(rawOutput);
-            batchIds.forEach((id) => highlightedIds.add(id));
-            onPercent(((b + 1) / totalBatches) * 100);
-        }
+            const batchSize = Math.max(20, settings.highlightBatchSize);
+            const totalBatches = Math.ceil(segments.length / batchSize);
+            const highlightedIds = new Set<number>();
 
-        return segments.map((seg) => ({
-            ...seg,
-            highlight: highlightedIds.has(seg.id),
-        }));
+            for (let b = 0; b < totalBatches; b++) {
+                const slice = segments.slice(b * batchSize, (b + 1) * batchSize);
+                const numberedBlock = slice.map((seg) => `${seg.id}: [${seg.timestamp}] ${seg.text}`).join("\n");
+                const fullPrompt = `${settings.highlightPrompt}\n\n${numberedBlock}\n\nJSON array:`;
+
+                let rawOutput = "";
+                try {
+                    if (settings.llmMode === "llama-server") {
+                        rawOutput = await this.callLlamaServer(fullPrompt, settings);
+                    } else {
+                        rawOutput = await this.callLlamaCli(fullPrompt, settings);
+                    }
+                } catch {
+                    rawOutput = "[]";
+                }
+
+                const batchIds = parseHighlightedIds(rawOutput);
+                batchIds.forEach((id) => highlightedIds.add(id));
+                onPercent(((b + 1) / totalBatches) * 100);
+            }
+
+            return segments.map((seg) => ({
+                ...seg,
+                highlight: highlightedIds.has(seg.id),
+            }));
+        } finally {
+            // Thoroughly tear down managed llama-server process tree to release 100% of VRAM.
+            if (managedServer) {
+                this.activeProcesses.delete(managedServer);
+                await killProcessTree(managedServer);
+            }
+        }
     }
 
     private async callLlamaServer(prompt: string, settings: TranscribeSettings): Promise<string> {

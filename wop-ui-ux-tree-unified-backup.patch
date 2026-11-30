@@ -1,0 +1,1630 @@
+diff --git a/src/modules/autoNoteFolderNRename/settings.ts b/src/modules/autoNoteFolderNRename/settings.ts
+index a52ba64..f90605e 100644
+--- a/src/modules/autoNoteFolderNRename/settings.ts
++++ b/src/modules/autoNoteFolderNRename/settings.ts
+@@ -50,7 +50,7 @@ export class autoFolderNoteAndRenameSettingsRenderer {
+             .setName("Default image name format")
+             .setDesc("Supported placeholders: {noteName}, {counter}, {date}, {time}.")
+             .addText((text) => {
+-                text.inputEl.addClass("wop-responsive-input");
++                text.inputEl.addClass("wop-path-input");
+                 return text
+                     .setValue(settings.imageNameFormat)
+                     .setPlaceholder("{noteName}_{counter}")
+diff --git a/src/modules/fileTreeColoring/fileTreeColoring.ts b/src/modules/fileTreeColoring/fileTreeColoring.ts
+index ad1a4f4..03560dd 100644
+--- a/src/modules/fileTreeColoring/fileTreeColoring.ts
++++ b/src/modules/fileTreeColoring/fileTreeColoring.ts
+@@ -66,11 +66,9 @@ function rootFolderPath(path: string): string {
+ 
+ function hashString(value: string): number {
+     let hash = 0;
+-
+     for (let index = 0; index < value.length; index += 1) {
+         hash = ((hash << 5) - hash + value.charCodeAt(index)) | 0;
+     }
+-
+     return hash >>> 0;
+ }
+ 
+@@ -80,7 +78,6 @@ function hashRatio(value: string): number {
+ 
+ function hexToRgb(value: string): RgbColor | null {
+     const hex = value.trim().replace(/^#/, "");
+-
+     if (!/^[0-9a-fA-F]{3}$|^[0-9a-fA-F]{6}$/.test(hex)) {
+         return null;
+     }
+@@ -102,11 +99,40 @@ function hexToRgb(value: string): RgbColor | null {
+ 
+ function rgbToHex(color: RgbColor): string {
+     const toHex = (component: number): string =>
+-        clamp(component, 0, 255).toString(16).padStart(2, "0");
+-
++        clamp(Math.round(component), 0, 255).toString(16).padStart(2, "0");
+     return `#${toHex(color.red)}${toHex(color.green)}${toHex(color.blue)}`;
+ }
+ 
++function rgbToHsl(color: RgbColor): HslColor {
++    const r = color.red / 255;
++    const g = color.green / 255;
++    const b = color.blue / 255;
++    const max = Math.max(r, g, b);
++    const min = Math.min(r, g, b);
++    const delta = max - min;
++    const lightness = (max + min) / 2;
++
++    let hue = 0;
++    let saturation = 0;
++
++    if (delta !== 0) {
++        saturation = delta / (1 - Math.abs(2 * lightness - 1));
++        if (max === r) {
++            hue = 60 * (((g - b) / delta) % 6);
++        } else if (max === g) {
++            hue = 60 * ((b - r) / delta + 2);
++        } else {
++            hue = 60 * ((r - g) / delta + 4);
++        }
++    }
++
++    return {
++        hue: (hue + 360) % 360,
++        saturation: saturation * 100,
++        lightness: lightness * 100,
++    };
++}
++
+ function hslToRgb(color: HslColor): RgbColor {
+     const hue = ((color.hue % 360) + 360) % 360;
+     const saturation = clamp(color.saturation, 0, 100) / 100;
+@@ -141,7 +167,6 @@ function hslToRgb(color: HslColor): RgbColor {
+     }
+ 
+     const match = lightness - chroma / 2;
+-
+     return {
+         red: Math.round((red + match) * 255),
+         green: Math.round((green + match) * 255),
+@@ -149,13 +174,11 @@ function hslToRgb(color: HslColor): RgbColor {
+     };
+ }
+ 
+-function applyOpacity(hex: string, opacity: number): string {
++export function applyColorOpacity(hex: string, opacity: number): string {
+     const rgb = hexToRgb(hex);
+-
+     if (!rgb) {
+         return hex;
+     }
+-
+     return `rgba(${rgb.red}, ${rgb.green}, ${rgb.blue}, ${clamp(opacity, 0, 1).toFixed(2)})`;
+ }
+ 
+@@ -163,23 +186,24 @@ function safeBackgroundColor(color: HslColor): string {
+     return rgbToHex(
+         hslToRgb({
+             hue: color.hue,
+-            saturation: clamp(
+-                color.saturation,
+-                SAFE_BG_SATURATION.min,
+-                SAFE_BG_SATURATION.max,
+-            ),
+-            lightness: clamp(
+-                color.lightness,
+-                SAFE_BG_LIGHTNESS.min,
+-                SAFE_BG_LIGHTNESS.max,
+-            ),
++            saturation: clamp(color.saturation, SAFE_BG_SATURATION.min, SAFE_BG_SATURATION.max),
++            lightness: clamp(color.lightness, SAFE_BG_LIGHTNESS.min, SAFE_BG_LIGHTNESS.max),
+         }),
+     );
+ }
+ 
++export function generateRandomFolderColor(): string {
++    return safeBackgroundColor({
++        hue: Math.floor(Math.random() * 360),
++        saturation: SAFE_BG_SATURATION.min + Math.random() * (SAFE_BG_SATURATION.max - SAFE_BG_SATURATION.min),
++        lightness: SAFE_BG_LIGHTNESS.min + Math.random() * (SAFE_BG_LIGHTNESS.max - SAFE_BG_LIGHTNESS.min),
++    });
++}
++
+ export class FileTreeColoringModule {
+     private observer: MutationObserver | null = null;
+     private scheduled = false;
++    private pendingInitSave = false;
+ 
+     private readonly folderColorCache = new Map<string, string>();
+     private readonly textColorCache = new Map<string, string>();
+@@ -188,6 +212,7 @@ export class FileTreeColoringModule {
+ 
+     register(): void {
+         this.plugin.app.workspace.onLayoutReady(() => {
++            this.initializeMissingTopLevelColors();
+             this.refresh();
+         });
+         this.plugin.registerEvent(
+@@ -202,14 +227,12 @@ export class FileTreeColoringModule {
+     destroy(): void {
+         this.stopObserver();
+         this.clearStyles();
+-
+         this.folderColorCache.clear();
+         this.textColorCache.clear();
+     }
+ 
+     refresh(): void {
+         this.stopObserver();
+-
+         this.folderColorCache.clear();
+         this.textColorCache.clear();
+ 
+@@ -222,16 +245,48 @@ export class FileTreeColoringModule {
+         this.startObserver();
+     }
+ 
++    /**
++     * Ensures every top-level folder has a fixed saved hex color (random only on first-time init).
++     */
++    initializeMissingTopLevelColors(): void {
++        const colors = this.plugin.settings.fileTreeColoring.folderColors;
++        const seeds = this.plugin.settings.fileTreeColoring.folderSeeds;
++        let changed = false;
++
++        const topFolders = this.plugin.app.vault
++            .getRoot()
++            .children.filter((child): child is TFolder => child instanceof TFolder);
++
++        for (const folder of topFolders) {
++            const key = normalizePath(folder.path);
++            if (!key || colors[key]) {
++                continue;
++            }
++            // Migrate legacy seed deterministically if present, otherwise pick a random initial color once.
++            const legacySeed = seeds[key];
++            colors[key] = legacySeed
++                ? safeBackgroundColor(this.createBaseHsl(`${key}:${legacySeed}`))
++                : generateRandomFolderColor();
++            changed = true;
++        }
++
++        if (changed) {
++            void this.plugin.saveSettings();
++        }
++    }
++
+     getMainFolderColor(folderPath: string): string {
+         const normalized = normalizePath(folderPath);
+-
+         if (!normalized) {
+             return safeBackgroundColor(this.createBaseHsl("root"));
+         }
+-
+         return this.getFolderColor(normalized);
+     }
+ 
++    getFolderTextColor(folderPath: string): string {
++        return this.getTextColor(folderPath);
++    }
++
+     private startObserver(): void {
+         if (this.observer) {
+             return;
+@@ -246,7 +301,6 @@ export class FileTreeColoringModule {
+             this.scheduleApply();
+         });
+ 
+-        // Observe only file-explorer containers instead of document.body to avoid editor typing overhead.
+         containers.forEach((container) => {
+             this.observer?.observe(container, {
+                 childList: true,
+@@ -265,9 +319,7 @@ export class FileTreeColoringModule {
+         if (this.scheduled) {
+             return;
+         }
+-
+         this.scheduled = true;
+-
+         window.requestAnimationFrame(() => {
+             this.scheduled = false;
+             this.applyToVisibleItems();
+@@ -276,7 +328,6 @@ export class FileTreeColoringModule {
+ 
+     private applyToVisibleItems(): void {
+         const items = document.querySelectorAll<HTMLElement>(FILE_EXPLORER_SELECTOR);
+-
+         items.forEach((item) => {
+             this.applyToItem(item);
+         });
+@@ -284,14 +335,8 @@ export class FileTreeColoringModule {
+ 
+     private clearStyles(): void {
+         const items = document.querySelectorAll<HTMLElement>(FILE_EXPLORER_SELECTOR);
+-
+         items.forEach((item) => {
+-            item.classList.remove(
+-                "wop-filetree-colored",
+-                "wop-filetree-folder",
+-                "wop-filetree-note",
+-            );
+-
++            item.classList.remove("wop-filetree-colored", "wop-filetree-folder", "wop-filetree-note");
+             item.style.removeProperty("--wop-filetree-bg");
+             item.style.removeProperty("--wop-filetree-text");
+         });
+@@ -299,13 +344,11 @@ export class FileTreeColoringModule {
+ 
+     private applyToItem(item: HTMLElement): void {
+         const path = this.resolveItemPath(item);
+-
+         if (!path) {
+             return;
+         }
+ 
+         const abstractFile = this.plugin.app.vault.getAbstractFileByPath(path);
+-
+         if (!abstractFile) {
+             return;
+         }
+@@ -322,7 +365,6 @@ export class FileTreeColoringModule {
+ 
+     private applyFolderStyle(item: HTMLElement, folderPath: string): void {
+         const color = this.getFolderColor(folderPath);
+-
+         this.applyElementStyle(item, {
+             background: color,
+             text: this.getTextColor(folderPath),
+@@ -332,13 +374,12 @@ export class FileTreeColoringModule {
+ 
+     private applyFileStyle(item: HTMLElement, file: TFile): void {
+         const parentPath = normalizePath(file.parent?.path ?? "");
+-        const color = parentPath
+-            ? this.getFolderColor(parentPath)
+-            : this.getRootFileColor(file.path);
++        const color = parentPath ? this.getFolderColor(parentPath) : this.getRootFileColor(file.path);
++        const text = parentPath ? this.getTextColor(parentPath) : this.getTextColor(file.path);
+ 
+         this.applyElementStyle(item, {
+             background: color,
+-            text: this.getTextColor(file.path),
++            text,
+             className: "wop-filetree-note",
+         });
+     }
+@@ -352,16 +393,14 @@ export class FileTreeColoringModule {
+         },
+     ): void {
+         const opacity = this.plugin.settings.fileTreeColoring.backgroundOpacity;
+-
+         item.classList.remove("wop-filetree-folder", "wop-filetree-note");
+         item.classList.add("wop-filetree-colored", options.className);
+-        item.style.setProperty("--wop-filetree-bg", applyOpacity(options.background, opacity));
++        item.style.setProperty("--wop-filetree-bg", applyColorOpacity(options.background, opacity));
+         item.style.setProperty("--wop-filetree-text", options.text);
+     }
+ 
+     private resolveItemPath(item: HTMLElement): string | null {
+         const directPath = item.getAttribute("data-path")?.trim();
+-
+         if (directPath) {
+             return directPath;
+         }
+@@ -376,7 +415,6 @@ export class FileTreeColoringModule {
+ 
+     private getFolderColor(folderPath: string): string {
+         const normalized = normalizePath(folderPath);
+-
+         const cached = this.folderColorCache.get(normalized);
+         if (cached) {
+             return cached;
+@@ -384,19 +422,57 @@ export class FileTreeColoringModule {
+ 
+         const depth = folderDepth(normalized);
+         const rootPath = rootFolderPath(normalized) || "root";
++        const colors = this.plugin.settings.fileTreeColoring.folderColors;
++
++        let baseHex = colors[rootPath];
++        if (!baseHex) {
++            // First-time init for a newly created folder: assign once and persist as fixed.
++            const legacySeed = this.plugin.settings.fileTreeColoring.folderSeeds[rootPath];
++            baseHex = legacySeed
++                ? safeBackgroundColor(this.createBaseHsl(`${rootPath}:${legacySeed}`))
++                : generateRandomFolderColor();
++            if (rootPath !== "root") {
++                colors[rootPath] = baseHex;
++                this.scheduleInitSave();
++            }
++        }
+ 
+-        const seedOverride = this.plugin.settings.fileTreeColoring.folderSeeds[rootPath];
+-        const seed = seedOverride ? `${rootPath}:${seedOverride}` : rootPath;
+-
+-        const base = this.createBaseHsl(seed);
+-        const adjusted =
+-            depth === 0 ? base : this.createNestedFolderColor(base, normalized, depth);
++        let result = baseHex;
++        if (depth > 0) {
++            const rgb = hexToRgb(baseHex);
++            if (rgb) {
++                const baseHsl = rgbToHsl(rgb);
++                // Smooth deterministic shade shift per nesting depth from the fixed parent color.
++                const lightnessStep = Math.min(24, depth * 6);
++                const adjustedLightness =
++                    baseHsl.lightness > 45
++                        ? clamp(baseHsl.lightness - lightnessStep, 20, 80)
++                        : clamp(baseHsl.lightness + lightnessStep, 20, 80);
++                result = rgbToHex(
++                    hslToRgb({
++                        hue: baseHsl.hue,
++                        saturation: clamp(baseHsl.saturation - depth * 3, 20, 95),
++                        lightness: adjustedLightness,
++                    }),
++                );
++            }
++        }
+ 
+-        const result = safeBackgroundColor(adjusted);
+         this.folderColorCache.set(normalized, result);
+         return result;
+     }
+ 
++    private scheduleInitSave(): void {
++        if (this.pendingInitSave) {
++            return;
++        }
++        this.pendingInitSave = true;
++        window.setTimeout(() => {
++            this.pendingInitSave = false;
++            void this.plugin.saveSettings();
++        }, 400);
++    }
++
+     private createBaseHsl(seed: string): HslColor {
+         return {
+             hue: Math.floor(hashRatio(`${seed}:hue`) * 360),
+@@ -409,25 +485,6 @@ export class FileTreeColoringModule {
+         };
+     }
+ 
+-    private createNestedFolderColor(base: HslColor, folderPath: string, depth: number): HslColor {
+-        const saturationOffset = (hashRatio(`${folderPath}:sat-offset`) - 0.5) * 10;
+-        const lightnessDrop = clamp(5 + hashRatio(`${folderPath}:light-drop`) * 7, 4, 12) * depth;
+-
+-        return {
+-            hue: base.hue,
+-            saturation: clamp(
+-                base.saturation + saturationOffset,
+-                SAFE_BG_SATURATION.min,
+-                SAFE_BG_SATURATION.max,
+-            ),
+-            lightness: clamp(
+-                base.lightness - lightnessDrop,
+-                SAFE_BG_LIGHTNESS.min,
+-                SAFE_BG_LIGHTNESS.max,
+-            ),
+-        };
+-    }
+-
+     private getRootFileColor(filePath: string): string {
+         return safeBackgroundColor(this.createBaseHsl(`root-file:${normalizePath(filePath)}`));
+     }
+@@ -439,8 +496,14 @@ export class FileTreeColoringModule {
+             return cached;
+         }
+ 
+-        const configured = this.plugin.settings.fileTreeColoring.textColor.trim() || "#ffffff";
+-        this.textColorCache.set(normalized, configured);
+-        return configured;
++        const rootPath = rootFolderPath(normalized);
++        const perFolder = rootPath
++            ? this.plugin.settings.fileTreeColoring.folderTextColors[rootPath]?.trim()
++            : "";
++        const resolved =
++            perFolder || this.plugin.settings.fileTreeColoring.textColor.trim() || "#f8fafc";
++
++        this.textColorCache.set(normalized, resolved);
++        return resolved;
+     }
+ }
+diff --git a/src/modules/fileTreeColoring/settings.ts b/src/modules/fileTreeColoring/settings.ts
+index 6071035..9fd9454 100644
+--- a/src/modules/fileTreeColoring/settings.ts
++++ b/src/modules/fileTreeColoring/settings.ts
+@@ -1,4 +1,5 @@
+ import { App, Notice, Setting, TFolder, normalizePath } from "obsidian";
++import { applyColorOpacity, generateRandomFolderColor } from "./fileTreeColoring";
+ import type { FileTreeColoringModule } from "./fileTreeColoring";
+ 
+ interface FileTreeColoringSettingsPluginApi {
+@@ -23,6 +24,8 @@ export interface FileTreeColorSettings {
+     textColor: string;
+     backgroundOpacity: number;
+     folderSeeds: Record<string, string>;
++    folderColors: Record<string, string>;
++    folderTextColors: Record<string, string>;
+ }
+ 
+ const DEFAULT_FOLDER_SETTINGS: FileTreeGradientSettings = {
+@@ -44,6 +47,8 @@ export const DEFAULT_FILE_TREE_COLOR_SETTINGS: FileTreeColorSettings = {
+     textColor: "#f8fafc",
+     backgroundOpacity: 0.72,
+     folderSeeds: {},
++    folderColors: {},
++    folderTextColors: {},
+ };
+ 
+ function clamp(value: number, min: number, max: number): number {
+@@ -57,11 +62,9 @@ function normalizeColor(value: unknown, fallback: string): string {
+ 
+ function normalizeOpacity(value: unknown, fallback: number): number {
+     const parsed = Number(value);
+-
+     if (!Number.isFinite(parsed)) {
+         return fallback;
+     }
+-
+     return clamp(parsed, 0.05, 1);
+ }
+ 
+@@ -76,7 +79,7 @@ function normalizeGradientSettings(
+     };
+ }
+ 
+-function normalizeSeedMap(value: unknown): Record<string, string> {
++function normalizeStringMap(value: unknown): Record<string, string> {
+     if (!value || typeof value !== "object") {
+         return {};
+     }
+@@ -112,42 +115,31 @@ export function normalizeFileTreeColorSettings(
+             data?.backgroundOpacity,
+             DEFAULT_FILE_TREE_COLOR_SETTINGS.backgroundOpacity,
+         ),
+-        folderSeeds: normalizeSeedMap(data?.folderSeeds),
++        folderSeeds: normalizeStringMap(data?.folderSeeds),
++        folderColors: normalizeStringMap(data?.folderColors),
++        folderTextColors: normalizeStringMap(data?.folderTextColors),
+     };
+ }
+ 
+-function readFileAsText(file: File): Promise<string> {
+-    return new Promise((resolve, reject) => {
+-        const reader = new FileReader();
+-        reader.onload = () => resolve(String(reader.result ?? ""));
+-        reader.onerror = () => reject(reader.error ?? new Error("Unable to read file."));
+-        reader.readAsText(file);
+-    });
+-}
+-
+-function createSeedValue(): string {
+-    return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+-}
+-
+ export class FileTreeColorSettingsRenderer {
+     constructor(private readonly plugin: FileTreeColoringSettingsPluginApi) {}
+ 
+     render(containerEl: HTMLElement): void {
+         containerEl.empty();
++        this.plugin.fileTreeColoring.initializeMissingTopLevelColors();
+ 
+         const panel = containerEl.createDiv({ cls: "wop-filetree-panel" });
+ 
+-        this.renderGeneralSettings(panel);
+-        this.renderFolderPreview(panel);
+-        this.renderImportExport(panel, () => this.render(containerEl));
++        this.renderGeneralSettings(panel, () => this.render(containerEl));
++        this.renderFolderColors(panel, () => this.render(containerEl));
+     }
+ 
+-    private renderGeneralSettings(panel: HTMLElement): void {
++    private renderGeneralSettings(panel: HTMLElement, rerender: () => void): void {
+         new Setting(panel).setName("File tree coloring").setHeading();
+ 
+         new Setting(panel)
+             .setName("Enable coloring")
+-            .setDesc("Apply deterministic colors to folders and notes in the file explorer.")
++            .setDesc("Apply fixed per-folder colors to folders and notes in the file explorer.")
+             .addToggle((toggle) => {
+                 toggle.setValue(this.plugin.settings.fileTreeColoring.enabled).onChange(async (value) => {
+                     this.plugin.settings.fileTreeColoring.enabled = value;
+@@ -156,12 +148,13 @@ export class FileTreeColorSettingsRenderer {
+             });
+ 
+         new Setting(panel)
+-            .setName("Text color")
+-            .setDesc("Global text color applied to all file tree entries.")
++            .setName("Default text color")
++            .setDesc("Fallback text color for folders that do not have a custom per-folder text color.")
+             .addColorPicker((picker) => {
+                 picker.setValue(this.plugin.settings.fileTreeColoring.textColor).onChange(async (value) => {
+                     this.plugin.settings.fileTreeColoring.textColor = value;
+                     await this.saveAndRefresh();
++                    rerender();
+                 });
+             });
+ 
+@@ -176,134 +169,117 @@ export class FileTreeColorSettingsRenderer {
+                     .onChange(async (value) => {
+                         this.plugin.settings.fileTreeColoring.backgroundOpacity = Number(value.toFixed(2));
+                         await this.saveAndRefresh();
++                        this.updateLivePreviews(panel);
+                     });
+             });
+     }
+ 
+-    private renderFolderPreview(panel: HTMLElement): void {
++    private renderFolderColors(panel: HTMLElement, rerender: () => void): void {
+         new Setting(panel)
+             .setName("Top-level folders")
+-            .setDesc("Repick generates a new deterministic color seed for the selected root folder.")
++            .setDesc("Colors are randomized once on initial setup and stay fixed. Pick custom background and text colors per folder.")
+             .setHeading();
+ 
+         const folders = this.plugin.app.vault
+             .getRoot()
+-            .children.filter((child): child is TFolder => child instanceof TFolder);
++            .children.filter((child): child is TFolder => child instanceof TFolder)
++            .sort((a, b) => a.name.localeCompare(b.name));
+ 
+         if (folders.length === 0) {
+             panel.createEl("p", { text: "No top-level folders found." });
+             return;
+         }
+ 
+-        folders.forEach((folder) => {
+-            const color = this.plugin.fileTreeColoring.getMainFolderColor(folder.path);
++        const cfg = this.plugin.settings.fileTreeColoring;
+ 
+-            const setting = new Setting(panel).setName(folder.name).setDesc(folder.path);
++        folders.forEach((folder) => {
++            const key = normalizePath(folder.path);
++            const bgColor = this.plugin.fileTreeColoring.getMainFolderColor(key);
++            const customText = cfg.folderTextColors[key];
++            const effectiveText = customText || cfg.textColor;
+ 
+-            const swatch = setting.controlEl.createDiv({ cls: "wop-filetree-swatch" });
+-            swatch.style.background = color;
++            const setting = new Setting(panel).setName(folder.name);
+ 
+-            const hexLabel = setting.controlEl.createSpan({
+-                cls: "wop-filetree-hex",
+-                text: color,
++            // Live preview chip right inside Settings so user sees exact contrast immediately.
++            const previewEl = setting.descEl.createSpan({
++                cls: "wop-filetree-live-preview",
++                text: `${folder.name} / note.md`,
++            });
++            previewEl.dataset.folderBg = bgColor;
++            previewEl.style.background = applyColorOpacity(bgColor, cfg.backgroundOpacity);
++            previewEl.style.color = effectiveText;
++
++            const bgLabel = setting.controlEl.createSpan({ cls: "wop-picker-label", text: "BG" });
++            bgLabel.title = "Folder background color";
++
++            let bgPickerRef: { setValue: (hex: string) => unknown } | null = null;
++            setting.addColorPicker((picker) => {
++                bgPickerRef = picker;
++                picker.setValue(bgColor).onChange(async (value) => {
++                    cfg.folderColors[key] = value;
++                    previewEl.dataset.folderBg = value;
++                    previewEl.style.background = applyColorOpacity(value, cfg.backgroundOpacity);
++                    await this.saveAndRefresh();
++                });
+             });
+ 
+-            setting.addButton((button) => {
+-                button
+-                    .setButtonText("Repick")
+-                    .setCta()
+-                    .onClick(async () => {
+-                        this.repickFolderColor(folder.path);
+-                        await this.saveAndRefresh();
++            const textLabel = setting.controlEl.createSpan({ cls: "wop-picker-label", text: "Text" });
++            textLabel.title = "Per-folder text color";
+ 
+-                        const nextColor = this.plugin.fileTreeColoring.getMainFolderColor(folder.path);
+-                        swatch.style.background = nextColor;
+-                        hexLabel.setText(nextColor);
+-                        new Notice(`Updated color seed for ${folder.name}.`);
+-                    });
++            let textPickerRef: { setValue: (hex: string) => unknown } | null = null;
++            setting.addColorPicker((picker) => {
++                textPickerRef = picker;
++                picker.setValue(effectiveText).onChange(async (value) => {
++                    cfg.folderTextColors[key] = value;
++                    previewEl.style.color = value;
++                    await this.saveAndRefresh();
++                });
+             });
+-        });
+-    }
+-
+-    private renderImportExport(panel: HTMLElement, rerender: () => void): void {
+-        new Setting(panel).setName("Backup and restore").setHeading();
+ 
+-        const setting = new Setting(panel)
+-            .setName("Import / export")
+-            .setDesc("Export settings to JSON or import a previously saved configuration.");
++            setting.addExtraButton((btn) =>
++                btn
++                    .setIcon("dices")
++                    .setTooltip("Suggest a random background color")
++                    .onClick(async () => {
++                        const nextColor = generateRandomFolderColor();
++                        cfg.folderColors[key] = nextColor;
++                        bgPickerRef?.setValue(nextColor);
++                        previewEl.dataset.folderBg = nextColor;
++                        previewEl.style.background = applyColorOpacity(nextColor, cfg.backgroundOpacity);
++                        await this.saveAndRefresh();
++                    }),
++            );
+ 
+-        setting.addButton((button) => {
+-            button.setButtonText("Export").onClick(() => {
+-                this.exportSettingsJson();
+-            });
++            setting.addExtraButton((btn) =>
++                btn
++                    .setIcon("rotate-ccw")
++                    .setTooltip("Reset per-folder text color to default")
++                    .onClick(async () => {
++                        delete cfg.folderTextColors[key];
++                        textPickerRef?.setValue(cfg.textColor);
++                        previewEl.style.color = cfg.textColor;
++                        await this.saveAndRefresh();
++                        new Notice(`Reset text color for ${folder.name} to default.`);
++                    }),
++            );
+         });
+ 
+-        setting.addButton((button) => {
+-            button
+-                .setButtonText("Import")
+-                .setWarning()
+-                .onClick(async () => {
+-                    await this.importSettingsJson(rerender);
+-                });
+-        });
++        // Keep rerender referenced cleanly for future bulk actions.
++        void rerender;
+     }
+ 
+-    private repickFolderColor(folderPath: string): void {
+-        const normalized = normalizePath(folderPath.trim());
+-        if (!normalized || normalized === "/") {
+-            return;
+-        }
+-
+-        this.plugin.settings.fileTreeColoring.folderSeeds[normalized] = createSeedValue();
++    private updateLivePreviews(panel: HTMLElement): void {
++        const opacity = this.plugin.settings.fileTreeColoring.backgroundOpacity;
++        panel.querySelectorAll<HTMLElement>(".wop-filetree-live-preview").forEach((el) => {
++            const bg = el.dataset.folderBg;
++            if (bg) {
++                el.style.background = applyColorOpacity(bg, opacity);
++            }
++        });
+     }
+ 
+     private async saveAndRefresh(): Promise<void> {
+         await this.plugin.saveSettings();
+         this.plugin.fileTreeColoring.refresh();
+     }
+-
+-    private exportSettingsJson(): void {
+-        const data = JSON.stringify(this.plugin.settings.fileTreeColoring, null, 2);
+-        const blob = new Blob([data], { type: "application/json" });
+-        const url = URL.createObjectURL(blob);
+-
+-        const link = document.createElement("a");
+-        link.href = url;
+-        link.download = "file-tree-color-settings.json";
+-        document.body.appendChild(link);
+-        link.click();
+-        link.remove();
+-        URL.revokeObjectURL(url);
+-
+-        new Notice("Exported settings.");
+-    }
+-
+-    private async importSettingsJson(rerender: () => void): Promise<void> {
+-        const input = document.createElement("input");
+-        input.type = "file";
+-        input.accept = ".json,application/json";
+-
+-        input.addEventListener("change", () => {
+-            const file = input.files?.[0];
+-            if (!file) {
+-                return;
+-            }
+-
+-            void (async () => {
+-                try {
+-                    const raw = await readFileAsText(file);
+-                    const parsed = JSON.parse(raw) as Partial<FileTreeColorSettings>;
+-                    this.plugin.settings.fileTreeColoring = normalizeFileTreeColorSettings(parsed);
+-                    await this.saveAndRefresh();
+-                    rerender();
+-                    new Notice("Imported settings successfully.");
+-                } catch (error) {
+-                    console.error(error);
+-                    new Notice("Failed to import settings. Invalid JSON file.");
+-                }
+-            })();
+-        });
+-
+-        input.click();
+-    }
+ }
+diff --git a/src/modules/instaNote/settings.ts b/src/modules/instaNote/settings.ts
+index 8e1dbed..79d9eb7 100644
+--- a/src/modules/instaNote/settings.ts
++++ b/src/modules/instaNote/settings.ts
+@@ -99,7 +99,7 @@ export class InstaNoteSettingsRenderer {
+             .setName("Default folder")
+             .setDesc("Vault folder where newly created Insta Notes are saved. Leave empty for vault root.")
+             .addText((text) => {
+-                text.inputEl.addClass("wop-responsive-input");
++                text.inputEl.addClass("wop-path-input");
+                 return text
+                     .setPlaceholder("Leave empty for vault root")
+                     .setValue(cfg.defaultFolder)
+@@ -113,7 +113,7 @@ export class InstaNoteSettingsRenderer {
+             .setName("Default open page")
+             .setDesc("Optional note path or name to open automatically when Insta Note launches (e.g. Scratchpad.md).")
+             .addText((text) => {
+-                text.inputEl.addClass("wop-responsive-input");
++                text.inputEl.addClass("wop-path-input");
+                 return text
+                     .setPlaceholder("Optional (e.g. Notes/Scratchpad.md)")
+                     .setValue(cfg.defaultOpenPage)
+@@ -137,7 +137,7 @@ export class InstaNoteSettingsRenderer {
+             .setName("New note prefix")
+             .setDesc("Filename prefix before the timestamp (e.g. Untitled 2026-11-30 20-38-05.md).")
+             .addText((text) => {
+-                text.inputEl.addClass("wop-responsive-input");
++                text.inputEl.addClass("wop-path-input");
+                 return text
+                     .setPlaceholder("Untitled")
+                     .setValue(cfg.filenamePrefix)
+diff --git a/src/modules/magicWikilink/settings.ts b/src/modules/magicWikilink/settings.ts
+index d009853..a545b7a 100644
+--- a/src/modules/magicWikilink/settings.ts
++++ b/src/modules/magicWikilink/settings.ts
+@@ -69,7 +69,7 @@ export class MagicWikilinkSettingsRenderer {
+             .setName("Minimum chars for suggestions")
+             .setDesc("How many characters are needed before the suggestion popup appears (1–12).")
+             .addText((text) => {
+-                text.inputEl.addClass("wop-responsive-input");
++                text.inputEl.addClass("wop-path-input");
+                 text.setPlaceholder("2")
+                     .setValue(String(this.plugin.settings.magicWikilink.minCharsForSuggest))
+                     .onChange(async (value) => {
+@@ -93,7 +93,7 @@ export class MagicWikilinkSettingsRenderer {
+             .setName("Maximum suggestions")
+             .setDesc("Maximum wikilink suggestions shown in the popup (1–20).")
+             .addText((text) => {
+-                text.inputEl.addClass("wop-responsive-input");
++                text.inputEl.addClass("wop-path-input");
+                 text.setPlaceholder("8")
+                     .setValue(String(this.plugin.settings.magicWikilink.maxSuggestions))
+                     .onChange(async (value) => {
+@@ -127,7 +127,7 @@ export class MagicWikilinkSettingsRenderer {
+             .setName("New note folder")
+             .setDesc("Fallback folder when source-note location cannot be resolved. Leave empty to use vault root.")
+             .addText((text) => {
+-                text.inputEl.addClass("wop-responsive-input");
++                text.inputEl.addClass("wop-path-input");
+                 return text
+                     .setPlaceholder("")
+                     .setValue(this.plugin.settings.magicWikilink.newNoteFolder)
+diff --git a/src/modules/slashCommand/settings.ts b/src/modules/slashCommand/settings.ts
+index a442bed..dcc0684 100644
+--- a/src/modules/slashCommand/settings.ts
++++ b/src/modules/slashCommand/settings.ts
+@@ -57,31 +57,7 @@ function makeUniqueIds(values: string[], prefix: string): string[] {
+     });
+ }
+ 
+-function readFileAsText(file: File): Promise<string> {
+-    return new Promise((resolve, reject) => {
+-        const reader = new FileReader();
+-        reader.onload = () => resolve(String(reader.result ?? ""));
+-        reader.onerror = () => reject(reader.error ?? new Error("Failed to read file"));
+-        reader.readAsText(file);
+-    });
+-}
+ 
+-function toSeedDataFromGroup(group: TriggerGroupConfig): SlashSeedData {
+-    const commands = group.commands.reduce<Record<string, SlashSeedCommand>>((acc, command, index) => {
+-        const key = toSafeId(command.command || command.id, `command-${index + 1}`);
+-        acc[key] = {
+-            command: command.command,
+-            alias: command.alias?.trim() ? command.alias : null,
+-            value: command.value,
+-        };
+-        return acc;
+-    }, {});
+-
+-    return {
+-        hotKey: group.trigger,
+-        commands,
+-    };
+-}
+ 
+ export function buildDefaultSlashCommands(data: SlashSeedData): SlashCommandConfig[] {
+     const entries = Object.values(data.commands);
+@@ -190,14 +166,14 @@ export class SlashModuleSettingsRenderer {
+                     this.plugin.settings.slash.triggerGroups.push({
+                         id: nextId,
+                         trigger: nextTrigger,
+-                        enabled: false,
++                        enabled: true,
+                         commands: [
+                             {
+                                 id: `${nextId}-cmd-1`,
+                                 command: "new-command",
+                                 alias: "",
+                                 value: "",
+-                                enabled: false,
++                                enabled: true,
+                             },
+                         ],
+                     });
+@@ -384,84 +360,5 @@ export class SlashModuleSettingsRenderer {
+                     refresh();
+                 }),
+             );
+-
+-        new Setting(panelEl)
+-            .setName("Import or export config")
+-            .setDesc("Import commands into this group or export this group as JSON.")
+-            .addButton((button) =>
+-                button.setButtonText("Export JSON").onClick(() => {
+-                    this.exportGroupDataJson(group, groupIndex);
+-                }),
+-            )
+-            .addButton((button) =>
+-                button.setButtonText("Import JSON").onClick(() => {
+-                    this.importGroupDataJson(group, refresh);
+-                }),
+-            );
+-    }
+-
+-    private exportGroupDataJson(group: TriggerGroupConfig, groupIndex: number): void {
+-        const payload = toSeedDataFromGroup(group);
+-        const data = JSON.stringify(payload, null, 2);
+-        const blob = new Blob([data], { type: "application/json" });
+-        const url = URL.createObjectURL(blob);
+-        const link = document.createElement("a");
+-        const safeGroup = toSafeId(group.id, `group-${groupIndex + 1}`);
+-        link.href = url;
+-        link.download = `${safeGroup}-data.json`;
+-        document.body.appendChild(link);
+-        link.click();
+-        link.remove();
+-        URL.revokeObjectURL(url);
+-        new Notice("Exported group data.json.");
+-    }
+-
+-    private importGroupDataJson(group: TriggerGroupConfig, refresh: () => void): void {
+-        const input = document.createElement("input");
+-        input.type = "file";
+-        input.accept = ".json,application/json";
+-
+-        input.addEventListener("change", () => {
+-            const file = input.files?.[0];
+-            if (!file) {
+-                return;
+-            }
+-
+-            void (async () => {
+-                try {
+-                    const raw = await readFileAsText(file);
+-                    const parsed = JSON.parse(raw) as Partial<SlashSeedData>;
+-                    if (!parsed || typeof parsed !== "object" || !parsed.commands || typeof parsed.commands !== "object") {
+-                        new Notice("Invalid data.json format.");
+-                        return;
+-                    }
+-
+-                    const importedCommands = buildDefaultSlashCommands({
+-                        hotKey: String(parsed.hotKey ?? (group.trigger || "/")),
+-                        commands: parsed.commands as Record<string, SlashSeedCommand>,
+-                    });
+-
+-                    group.commands = importedCommands;
+-                    const importedTrigger = String(parsed.hotKey ?? "").slice(0, 1);
+-                    if (importedTrigger) {
+-                        const alreadyUsed = this.plugin.settings.slash.triggerGroups.some(
+-                            (entry) => entry.id !== group.id && entry.trigger === importedTrigger,
+-                        );
+-                        if (!alreadyUsed) {
+-                            group.trigger = importedTrigger;
+-                        }
+-                    }
+-
+-                    this.plugin.settings.slash = normalizeSlashSettings(this.plugin.settings.slash);
+-                    await this.plugin.saveSettings();
+-                    refresh();
+-                    new Notice("Imported data.json into this group.");
+-                } catch {
+-                    new Notice("Failed to import JSON.");
+-                }
+-            })();
+-        });
+-
+-        input.click();
+     }
+ }
+diff --git a/src/modules/templateCommand/settings.ts b/src/modules/templateCommand/settings.ts
+index 65d70f5..24cea14 100644
+--- a/src/modules/templateCommand/settings.ts
++++ b/src/modules/templateCommand/settings.ts
+@@ -66,7 +66,7 @@ export class TemplateCommandSettingsRenderer {
+             .setName("Trigger symbol")
+             .setDesc("One character used to open template suggestions.")
+             .addText((text) => {
+-                text.inputEl.addClass("wop-responsive-input");
++                text.inputEl.addClass("wop-path-input");
+                 text.setPlaceholder("!")
+                     .setValue(this.plugin.settings.templateCommand.trigger)
+                     .onChange(async (value) => {
+@@ -95,7 +95,7 @@ export class TemplateCommandSettingsRenderer {
+             .setName("Template folder")
+             .setDesc("Folder path to scan for template files. Example: templates/")
+             .addText((text) => {
+-                text.inputEl.addClass("wop-responsive-input");
++                text.inputEl.addClass("wop-path-input");
+                 text.setPlaceholder("templates/")
+                     .setValue(this.plugin.settings.templateCommand.templateFolder)
+                     .onChange(async (value) => {
+diff --git a/src/modules/transcribe/settings.ts b/src/modules/transcribe/settings.ts
+index d88d0f2..ebd7345 100644
+--- a/src/modules/transcribe/settings.ts
++++ b/src/modules/transcribe/settings.ts
+@@ -200,7 +200,7 @@ export class TranscribeSettingsRenderer {
+             .setName("Default folder")
+             .setDesc("Vault folder where synthesis notes are created. Leave empty for vault root.")
+             .addText((text) => {
+-                text.inputEl.addClass("wop-responsive-input");
++                text.inputEl.addClass("wop-path-input");
+                 return text
+                     .setPlaceholder("Leave empty for vault root")
+                     .setValue(cfg.targetFolder)
+@@ -214,7 +214,7 @@ export class TranscribeSettingsRenderer {
+             .setName("yt-dlp executable path")
+             .setDesc("Full path or command name for yt-dlp (e.g. C:\\tools\\yt-dlp.exe). Test also verifies ffmpeg.")
+             .addText((text) => {
+-                text.inputEl.addClass("wop-responsive-input");
++                text.inputEl.addClass("wop-path-input");
+                 return text
+                     .setPlaceholder("yt-dlp")
+                     .setValue(cfg.ytDlpPath)
+@@ -252,7 +252,7 @@ export class TranscribeSettingsRenderer {
+                 .setName("whisper-cli executable path")
+                 .setDesc("Test verifies both whisper-cli executable and the configured GGML/GGUF model file.")
+                 .addText((text) => {
+-                    text.inputEl.addClass("wop-responsive-input");
++                    text.inputEl.addClass("wop-path-input");
+                     return text
+                         .setPlaceholder("C:\\path\\to\\whisper-cli.exe")
+                         .setValue(cfg.whisperCliPath)
+@@ -271,7 +271,7 @@ export class TranscribeSettingsRenderer {
+                 .setName("whisper GGML/GGUF model path")
+                 .setDesc("Path to ggml-large-v3-turbo.bin or compatible model file.")
+                 .addText((text) => {
+-                    text.inputEl.addClass("wop-responsive-input");
++                    text.inputEl.addClass("wop-path-input");
+                     return text
+                         .setPlaceholder("C:\\models\\ggml-large-v3-turbo.bin")
+                         .setValue(cfg.whisperModelPath)
+@@ -284,7 +284,7 @@ export class TranscribeSettingsRenderer {
+             new Setting(containerEl)
+                 .setName("whisper-server inference URL")
+                 .addText((text) => {
+-                    text.inputEl.addClass("wop-responsive-input");
++                    text.inputEl.addClass("wop-path-input");
+                     return text
+                         .setPlaceholder("http://127.0.0.1:8081/inference")
+                         .setValue(cfg.whisperServerUrl)
+@@ -303,7 +303,7 @@ export class TranscribeSettingsRenderer {
+                 .setName("Python executable path")
+                 .setDesc("Python environment where faster-whisper is installed. Test verifies package and CUDA devices.")
+                 .addText((text) => {
+-                    text.inputEl.addClass("wop-responsive-input");
++                    text.inputEl.addClass("wop-path-input");
+                     return text
+                         .setPlaceholder("python")
+                         .setValue(cfg.fasterWhisperPythonPath)
+@@ -380,7 +380,7 @@ export class TranscribeSettingsRenderer {
+                 .setName("llama-server executable path")
+                 .setDesc("Path to llama-server.exe. Used when auto-managing the server lifecycle and for testing.")
+                 .addText((text) => {
+-                    text.inputEl.addClass("wop-responsive-input");
++                    text.inputEl.addClass("wop-path-input");
+                     return text
+                         .setPlaceholder("C:\\path\\to\\llama-server.exe")
+                         .setValue(cfg.llamaServerPath)
+@@ -409,7 +409,7 @@ export class TranscribeSettingsRenderer {
+                 .setName("llama-server base URL")
+                 .setDesc("Host and port for llama-server (used directly if already running, or bound when auto-started).")
+                 .addText((text) => {
+-                    text.inputEl.addClass("wop-responsive-input");
++                    text.inputEl.addClass("wop-path-input");
+                     return text
+                         .setPlaceholder("http://127.0.0.1:8080")
+                         .setValue(cfg.llamaServerUrl)
+@@ -422,7 +422,7 @@ export class TranscribeSettingsRenderer {
+             new Setting(containerEl)
+                 .setName("llama-cli executable path")
+                 .addText((text) => {
+-                    text.inputEl.addClass("wop-responsive-input");
++                    text.inputEl.addClass("wop-path-input");
+                     return text
+                         .setPlaceholder("C:\\path\\to\\llama-cli.exe")
+                         .setValue(cfg.llamaCliPath)
+@@ -442,7 +442,7 @@ export class TranscribeSettingsRenderer {
+             .setName("Main GGUF model path")
+             .setDesc("Path to the GGUF model used by llama-server / llama-cli.")
+             .addText((text) => {
+-                text.inputEl.addClass("wop-responsive-input");
++                text.inputEl.addClass("wop-path-input");
+                 return text
+                     .setPlaceholder("C:\\models\\model-q4_k_m.gguf")
+                     .setValue(cfg.llamaModelPath)
+@@ -474,7 +474,7 @@ export class TranscribeSettingsRenderer {
+                     .setName("Separate MTP / draft GGUF path")
+                     .setDesc("Path to the external MTP or draft GGUF passed via -md.")
+                     .addText((text) => {
+-                        text.inputEl.addClass("wop-responsive-input");
++                        text.inputEl.addClass("wop-path-input");
+                         return text
+                             .setPlaceholder("C:\\models\\model-mtp-draft.gguf")
+                             .setValue(cfg.llamaMtpModelPath)
+@@ -584,7 +584,7 @@ export class TranscribeSettingsRenderer {
+             .setDesc("Structured prompt sent to llama.cpp to return a JSON array of line IDs.")
+             .addTextArea((area) => {
+                 area.inputEl.rows = 4;
+-                area.inputEl.addClass("wop-responsive-input");
++                area.inputEl.addClass("wop-prompt-textarea");
+                 return area.setValue(cfg.highlightPrompt).onChange(async (value) => {
+                     cfg.highlightPrompt = value.trim() || DEFAULT_HIGHLIGHT_PROMPT;
+                     await this.plugin.saveSettings();
+diff --git a/src/modules/variableParser/settings.ts b/src/modules/variableParser/settings.ts
+index 928a36a..c290cdd 100644
+--- a/src/modules/variableParser/settings.ts
++++ b/src/modules/variableParser/settings.ts
+@@ -1,4 +1,4 @@
+-import { Notice, Setting } from "obsidian";
++import { Setting } from "obsidian";
+ import variableSeedData from "./defaultRules.json";
+ 
+ interface VariableSettingsPluginApi {
+@@ -55,23 +55,7 @@ function buildDefaultVariableRules(data: VariableSeedData): VariableRuleConfig[]
+     }));
+ }
+ 
+-function toSeedDataFromRules(rules: VariableRuleConfig[]): VariableSeedData {
+-    return {
+-        rules: rules.map((rule) => ({
+-            pattern: rule.pattern,
+-            replacement: rule.replacement,
+-        })),
+-    };
+-}
+ 
+-function readFileAsText(file: File): Promise<string> {
+-    return new Promise((resolve, reject) => {
+-        const reader = new FileReader();
+-        reader.onload = () => resolve(String(reader.result ?? ""));
+-        reader.onerror = () => reject(reader.error ?? new Error("Failed to read file"));
+-        reader.readAsText(file);
+-    });
+-}
+ 
+ export const DEFAULT_VARIABLE_PARSER_SETTINGS: VariableParserSettings = {
+     enabled: true,
+@@ -179,70 +163,5 @@ export class VariableParserSettingsRenderer {
+                     }),
+                 );
+         });
+-
+-        new Setting(panelEl)
+-            .setName("Import or export rules")
+-            .setDesc("Import rules from JSON or export current rules as JSON.")
+-            .addButton((button) =>
+-                button.setButtonText("Export JSON").onClick(() => {
+-                    this.exportRulesJson();
+-                }),
+-            )
+-            .addButton((button) =>
+-                button.setButtonText("Import JSON").onClick(() => {
+-                    this.importRulesJson(refresh);
+-                }),
+-            );
+-    }
+-
+-    private exportRulesJson(): void {
+-        const payload = toSeedDataFromRules(this.plugin.settings.variableParser.rules);
+-        const data = JSON.stringify(payload, null, 2);
+-        const blob = new Blob([data], { type: "application/json" });
+-        const url = URL.createObjectURL(blob);
+-        const link = document.createElement("a");
+-        link.href = url;
+-        link.download = "variable-parser-rules.json";
+-        document.body.appendChild(link);
+-        link.click();
+-        link.remove();
+-        URL.revokeObjectURL(url);
+-        new Notice("Exported variable parser rules.");
+-    }
+-
+-    private importRulesJson(refresh: () => void): void {
+-        const input = document.createElement("input");
+-        input.type = "file";
+-        input.accept = ".json,application/json";
+-
+-        input.addEventListener("change", () => {
+-            const file = input.files?.[0];
+-            if (!file) {
+-                return;
+-            }
+-
+-            void (async () => {
+-                try {
+-                    const raw = await readFileAsText(file);
+-                    const parsed = JSON.parse(raw) as Partial<VariableSeedData>;
+-                    if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.rules)) {
+-                        new Notice("Invalid variable parser JSON format.");
+-                        return;
+-                    }
+-
+-                    this.plugin.settings.variableParser.rules = buildDefaultVariableRules({
+-                        rules: parsed.rules,
+-                    });
+-                    this.plugin.settings.variableParser = normalizeVariableParserSettings(this.plugin.settings.variableParser);
+-                    await this.plugin.saveSettings();
+-                    refresh();
+-                    new Notice("Imported variable parser rules.");
+-                } catch {
+-                    new Notice("Failed to import variable parser rules.");
+-                }
+-            })();
+-        });
+-
+-        input.click();
+     }
+ }
+diff --git a/src/settings.ts b/src/settings.ts
+index e421476..d2cdf59 100644
+--- a/src/settings.ts
++++ b/src/settings.ts
+@@ -1,61 +1,65 @@
+-import { App, PluginSettingTab, Setting } from "obsidian";
++import { App, Notice, PluginSettingTab, Setting } from "obsidian";
+ import type MyPlugin from "./main";
+ 
+ import {
+     DEFAULT_SLASH_SETTINGS,
+     SlashModuleSettings,
+     SlashModuleSettingsRenderer,
++    normalizeSlashSettings,
+ } from "./modules/slashCommand/settings";
+ import {
+     DEFAULT_VARIABLE_PARSER_SETTINGS,
+     VariableParserSettings,
+     VariableParserSettingsRenderer,
++    normalizeVariableParserSettings,
+ } from "./modules/variableParser/settings";
+ import {
+     DEFAULT_TEMPLATE_COMMAND_SETTINGS,
+     TemplateCommandSettings,
+     TemplateCommandSettingsRenderer,
++    normalizeTemplateCommandSettings,
+ } from "./modules/templateCommand/settings";
+ import {
+     DEFAULT_MAGIC_WIKILINK_SETTINGS,
+     MagicWikilinkSettings,
+     MagicWikilinkSettingsRenderer,
++    normalizeMagicWikilinkSettings,
+ } from "./modules/magicWikilink/settings";
+ import {
+     CodeExecutorSettings,
+     CodeExecutorSettingsRenderer,
+     DEFAULT_CODE_EXECUTOR_SETTINGS,
++    normalizeCodeExecutorSettings,
+ } from "./modules/codeExecutor/settings";
+ import {
+     DEFAULT_FILE_TREE_COLOR_SETTINGS,
+     FileTreeColorSettings,
+     FileTreeColorSettingsRenderer,
++    normalizeFileTreeColorSettings,
+ } from "./modules/fileTreeColoring/settings";
+-// import {
+-//     DEFAULT_PER_NOTE_ENCRYPT_SETTINGS,
+-//     PerNoteEncryptSettings,
+-//     PerNoteEncryptSettingsRenderer,
+-//     normalizePerNoteEncryptSettings,
+-// } from "./modules/perNoteEncrypt/settings";
+ import {
+     autoFolderNoteAndRenameSettings,
+     autoFolderNoteAndRenameSettingsRenderer,
+     DEFAULT_AUTO_FOLDER_RENAME_SETTINGS,
++    normalizeAutoFolderNoteAndRenameSettings,
+ } from "./modules/autoNoteFolderNRename/settings";
+ import {
+     AssistantDotSettings,
+     AssistantDotSettingsRenderer,
+     DEFAULT_ASSISTANT_DOT_SETTINGS,
++    normalizeAssistantDotSettings,
+ } from "./modules/assistantDot/settings";
+ import {
+     DEFAULT_INSTA_NOTE_SETTINGS,
+     InstaNoteSettings,
+     InstaNoteSettingsRenderer,
++    normalizeInstaNoteSettings,
+ } from "./modules/instaNote/settings";
+ import {
+     DEFAULT_TRANSCRIBE_SETTINGS,
+     TranscribeSettings,
+     TranscribeSettingsRenderer,
++    normalizeTranscribeSettings,
+ } from "./modules/transcribe/settings";
+ 
+ const MODULE_SLASH = "slash";
+@@ -64,7 +68,6 @@ const MODULE_TEMPLATE_COMMAND = "template-command";
+ const MODULE_MAGIC_WIKILINK = "magic-wikilink";
+ const MODULE_CODE_EXECUTOR = "code-executor";
+ const MODULE_FILE_TREE_COLORS = "file-tree-colors";
+-// const MODULE_PER_NOTE_ENCRYPT = "per-note-encrypt";
+ const MODULE_AUTO_FOLDERNOTE_N_RENAME = "folder-note-n-rename";
+ const MODULE_ASSISTANT_DOT = "assistant-dot";
+ const MODULE_INSTA_NOTE = "insta-note";
+@@ -85,19 +88,20 @@ type ModuleId =
+ interface ModuleTabSpec {
+     id: ModuleId;
+     label: string;
++    isEnabled: (settings: MyPluginSettings) => boolean;
+ }
+ 
+ const MODULE_TABS: ModuleTabSpec[] = [
+-    { id: MODULE_SLASH, label: "/ Slash commands" },
+-    { id: MODULE_VARIABLE_PARSER, label: "* Variable parser" },
+-    { id: MODULE_TEMPLATE_COMMAND, label: "! Templates importer" },
+-    { id: MODULE_MAGIC_WIKILINK, label: "[[ Magic wikilink" },
+-    { id: MODULE_CODE_EXECUTOR, label: "[<> Code executor" },
+-    { id: MODULE_FILE_TREE_COLORS, label: "Tree colors" },
+-    { id: MODULE_AUTO_FOLDERNOTE_N_RENAME, label: "Auto folder note" },
+-    { id: MODULE_ASSISTANT_DOT, label: "Assistant dot" },
+-    { id: MODULE_INSTA_NOTE, label: "Insta note" },
+-    { id: MODULE_TRANSCRIBE, label: "Transcribe" },
++    { id: MODULE_SLASH, label: "/ Slash", isEnabled: (s) => s.slash.enabled },
++    { id: MODULE_VARIABLE_PARSER, label: "* Variables", isEnabled: (s) => s.variableParser.enabled },
++    { id: MODULE_TEMPLATE_COMMAND, label: "! Templates", isEnabled: (s) => s.templateCommand.enabled },
++    { id: MODULE_MAGIC_WIKILINK, label: "[[ Wikilink", isEnabled: (s) => s.magicWikilink.enabled },
++    { id: MODULE_CODE_EXECUTOR, label: "<> Code", isEnabled: (s) => s.codeExecutor.enabled },
++    { id: MODULE_FILE_TREE_COLORS, label: "Tree colors", isEnabled: (s) => s.fileTreeColoring.enabled },
++    { id: MODULE_AUTO_FOLDERNOTE_N_RENAME, label: "Folder note", isEnabled: (s) => s.autoFolderNoteAndRename.enabled },
++    { id: MODULE_ASSISTANT_DOT, label: "Assistant dot", isEnabled: (s) => s.assistantDot.enabled },
++    { id: MODULE_INSTA_NOTE, label: "Insta note", isEnabled: (s) => s.instaNote.enabled },
++    { id: MODULE_TRANSCRIBE, label: "Transcribe", isEnabled: (s) => s.transcribe.enabled },
+ ];
+ 
+ export interface MyPluginSettings {
+@@ -107,7 +111,6 @@ export interface MyPluginSettings {
+     magicWikilink: MagicWikilinkSettings;
+     codeExecutor: CodeExecutorSettings;
+     fileTreeColoring: FileTreeColorSettings;
+-    //perNoteEncrypt: PerNoteEncryptSettings;
+     autoFolderNoteAndRename: autoFolderNoteAndRenameSettings;
+     assistantDot: AssistantDotSettings;
+     instaNote: InstaNoteSettings;
+@@ -121,13 +124,27 @@ export const DEFAULT_SETTINGS: MyPluginSettings = {
+     magicWikilink: DEFAULT_MAGIC_WIKILINK_SETTINGS,
+     codeExecutor: DEFAULT_CODE_EXECUTOR_SETTINGS,
+     fileTreeColoring: DEFAULT_FILE_TREE_COLOR_SETTINGS,
+-    //perNoteEncrypt: DEFAULT_PER_NOTE_ENCRYPT_SETTINGS,
+     autoFolderNoteAndRename: DEFAULT_AUTO_FOLDER_RENAME_SETTINGS,
+     assistantDot: DEFAULT_ASSISTANT_DOT_SETTINGS,
+     instaNote: DEFAULT_INSTA_NOTE_SETTINGS,
+     transcribe: DEFAULT_TRANSCRIBE_SETTINGS,
+ };
+ 
++interface UnifiedBackupPayload {
++    schema: "wop-settings-v1";
++    exportedAt: string;
++    settings: Partial<MyPluginSettings>;
++}
++
++function readFileAsText(file: File): Promise<string> {
++    return new Promise((resolve, reject) => {
++        const reader = new FileReader();
++        reader.onload = () => resolve(String(reader.result ?? ""));
++        reader.onerror = () => reject(reader.error ?? new Error("Unable to read file."));
++        reader.readAsText(file);
++    });
++}
++
+ export class WopSettingTab extends PluginSettingTab {
+     plugin: MyPlugin;
+     private activeModuleId: ModuleId = MODULE_SLASH;
+@@ -159,16 +176,35 @@ export class WopSettingTab extends PluginSettingTab {
+ 
+     display(): void {
+         const { containerEl } = this;
+-
+         containerEl.empty();
+-        new Setting(containerEl).setName("WOP modules").setHeading();
++
++        // Top header with unified Export / Import for all WOP modules.
++        new Setting(containerEl)
++            .setName("WOP configuration")
++            .setDesc("Switch between modules below or back up / restore all module settings in one JSON file.")
++            .setHeading()
++            .addButton((btn) =>
++                btn.setButtonText("Export all").onClick(() => {
++                    this.exportAllSettings();
++                }),
++            )
++            .addButton((btn) =>
++                btn.setButtonText("Import all").onClick(() => {
++                    this.importAllSettings();
++                }),
++            );
+ 
+         const moduleTabsEl = containerEl.createDiv({ cls: "wop-module-tabs" });
+         for (const tab of MODULE_TABS) {
+-            const btn = moduleTabsEl.createEl("button", {
+-                text: tab.label,
+-                cls: "wop-module-tab",
++            const btn = moduleTabsEl.createEl("button", { cls: "wop-module-tab" });
++            const dot = btn.createSpan({
++                cls: tab.isEnabled(this.plugin.settings)
++                    ? "wop-module-status-dot is-on"
++                    : "wop-module-status-dot",
+             });
++            dot.title = tab.isEnabled(this.plugin.settings) ? "Enabled" : "Disabled";
++            btn.createSpan({ text: tab.label });
++
+             if (this.activeModuleId === tab.id) {
+                 btn.addClass("is-active");
+             }
+@@ -178,11 +214,6 @@ export class WopSettingTab extends PluginSettingTab {
+             });
+         }
+ 
+-        window.requestAnimationFrame(() => {
+-            const activeTab = moduleTabsEl.querySelector<HTMLButtonElement>(".wop-module-tab.is-active");
+-            activeTab?.scrollIntoView({ block: "nearest", inline: "center" });
+-        });
+-
+         containerEl.createEl("hr", { cls: "wop-section-divider" });
+ 
+         const modulePanelEl = containerEl.createDiv({ cls: "wop-module-panel" });
+@@ -208,4 +239,93 @@ export class WopSettingTab extends PluginSettingTab {
+             this.transcribeRenderer.render(modulePanelEl, () => this.display());
+         }
+     }
++
++    private exportAllSettings(): void {
++        const payload: UnifiedBackupPayload = {
++            schema: "wop-settings-v1",
++            exportedAt: new Date().toISOString(),
++            settings: this.plugin.settings,
++        };
++        const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
++        const url = URL.createObjectURL(blob);
++        const link = document.createElement("a");
++        link.href = url;
++        link.download = "wop-settings-backup.json";
++        document.body.appendChild(link);
++        link.click();
++        link.remove();
++        URL.revokeObjectURL(url);
++        new Notice("Exported all WOP settings.");
++    }
++
++    private importAllSettings(): void {
++        const input = document.createElement("input");
++        input.type = "file";
++        input.accept = ".json,application/json";
++
++        input.addEventListener("change", () => {
++            const file = input.files?.[0];
++            if (!file) {
++                return;
++            }
++
++            void (async () => {
++                try {
++                    const raw = await readFileAsText(file);
++                    const parsed = JSON.parse(raw) as Partial<UnifiedBackupPayload> & Partial<MyPluginSettings>;
++                    const source: Partial<MyPluginSettings> =
++                        parsed && typeof parsed === "object" && parsed.settings && typeof parsed.settings === "object"
++                            ? parsed.settings
++                            : parsed;
++
++                    if (!source || typeof source !== "object") {
++                        new Notice("Invalid WOP settings JSON file.");
++                        return;
++                    }
++
++                    const current = this.plugin.settings;
++                    this.plugin.settings = {
++                        slash: source.slash ? normalizeSlashSettings(source.slash) : current.slash,
++                        variableParser: source.variableParser
++                            ? normalizeVariableParserSettings(source.variableParser)
++                            : current.variableParser,
++                        templateCommand: source.templateCommand
++                            ? normalizeTemplateCommandSettings(source.templateCommand)
++                            : current.templateCommand,
++                        magicWikilink: source.magicWikilink
++                            ? normalizeMagicWikilinkSettings(source.magicWikilink)
++                            : current.magicWikilink,
++                        codeExecutor: source.codeExecutor
++                            ? normalizeCodeExecutorSettings(source.codeExecutor)
++                            : current.codeExecutor,
++                        fileTreeColoring: source.fileTreeColoring
++                            ? normalizeFileTreeColorSettings(source.fileTreeColoring)
++                            : current.fileTreeColoring,
++                        autoFolderNoteAndRename: source.autoFolderNoteAndRename
++                            ? normalizeAutoFolderNoteAndRenameSettings(source.autoFolderNoteAndRename)
++                            : current.autoFolderNoteAndRename,
++                        assistantDot: source.assistantDot
++                            ? normalizeAssistantDotSettings(source.assistantDot)
++                            : current.assistantDot,
++                        instaNote: source.instaNote
++                            ? normalizeInstaNoteSettings(source.instaNote)
++                            : current.instaNote,
++                        transcribe: source.transcribe
++                            ? normalizeTranscribeSettings(source.transcribe)
++                            : current.transcribe,
++                    };
++
++                    await this.plugin.saveSettings();
++                    this.plugin.fileTreeColoring?.refresh();
++                    this.plugin.assistantDot?.applySettings();
++                    this.display();
++                    new Notice("Imported WOP settings successfully.");
++                } catch {
++                    new Notice("Failed to import settings. Invalid JSON file.");
++                }
++            })();
++        });
++
++        input.click();
++    }
+ }
+diff --git a/styles.css b/styles.css
+index a77c683..54af235 100644
+--- a/styles.css
++++ b/styles.css
+@@ -6,19 +6,40 @@
+ 
+ .wop-module-tabs {
+     display: flex;
+-    gap: 8px;
++    flex-wrap: wrap;
++    gap: 6px;
+     margin: 8px 0 12px;
+-    overflow-x: auto;
+-    overflow-y: hidden;
+-    white-space: nowrap;
+-    scrollbar-width: thin;
+-    padding-bottom: 2px;
+ }
+ 
+ .wop-module-tab {
+-    padding: 6px 12px;
++    display: inline-flex;
++    align-items: center;
++    gap: 6px;
++    padding: 5px 11px;
++    border-radius: 8px;
++    border: 1px solid var(--background-modifier-border);
++    background: var(--background-secondary);
++    color: var(--text-normal);
++    font-size: var(--font-ui-small);
+     cursor: pointer;
+-    flex: 0 0 auto;
++    transition: background 0.12s ease, border-color 0.12s ease;
++}
++
++.wop-module-tab:hover {
++    background: var(--background-modifier-hover);
++    border-color: var(--background-modifier-border-hover);
++}
++
++.wop-module-status-dot {
++    width: 7px;
++    height: 7px;
++    border-radius: 999px;
++    background: var(--text-faint);
++    flex-shrink: 0;
++}
++
++.wop-module-status-dot.is-on {
++    background: #10b981;
+ }
+ 
+ .wop-module-tab.is-active {
+@@ -546,4 +567,78 @@
+     min-width: 30px;
+     text-align: right;
+     font-variant-numeric: tabular-nums;
+-}
+\ No newline at end of file
++}
++
++/* ===== Improved Config Input Widths & Dropdown Shade Visibility ===== */
++.wop-path-input {
++    min-width: 220px;
++    width: clamp(220px, 28vw, 380px);
++    font-size: var(--font-ui-small);
++}
++
++.wop-prompt-textarea {
++    min-width: 260px;
++    width: clamp(260px, 34vw, 460px);
++    min-height: 76px;
++    line-height: 1.45;
++    resize: vertical;
++    font-size: var(--font-ui-small);
++}
++
++/* Crisp, high-contrast dropdown & native select shading across dark/light themes */
++.wop-module-panel select.dropdown {
++    background-color: var(--background-primary);
++    color: var(--text-normal);
++    border: 1px solid var(--background-modifier-border-hover);
++    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.22);
++    border-radius: 6px;
++    padding-right: 28px;
++    min-width: 170px;
++}
++
++.wop-module-panel select.dropdown:hover,
++.wop-module-panel select.dropdown:focus {
++    border-color: var(--interactive-accent);
++    box-shadow: 0 0 0 2px color-mix(in srgb, var(--interactive-accent) 24%, transparent);
++}
++
++.wop-module-panel select.dropdown option {
++    background-color: var(--background-primary);
++    color: var(--text-normal);
++    padding: 6px 10px;
++}
++
++.wop-instanote-results {
++    background: var(--background-primary);
++    border: 1px solid var(--background-modifier-border-hover);
++    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.38);
++}
++
++.wop-instanote-result-item {
++    border-left: 3px solid transparent;
++}
++
++.wop-instanote-result-item:hover,
++.wop-instanote-result-item.is-selected {
++    background: color-mix(in srgb, var(--interactive-accent) 20%, var(--background-primary));
++    border-left-color: var(--interactive-accent);
++}
++
++/* ===== File Tree Coloring Live Preview & Picker Labels ===== */
++.wop-filetree-live-preview {
++    display: inline-block;
++    margin-top: 4px;
++    padding: 3px 10px;
++    border-radius: 6px;
++    font-size: var(--font-ui-smaller);
++    font-weight: 500;
++    border: 1px solid rgba(255, 255, 255, 0.12);
++}
++
++.wop-picker-label {
++    font-size: var(--font-ui-smaller);
++    color: var(--text-muted);
++    font-weight: 600;
++    margin-left: 6px;
++    margin-right: 2px;
++}

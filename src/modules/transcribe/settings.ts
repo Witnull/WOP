@@ -1,7 +1,16 @@
-import { Setting } from "obsidian";
+import { Notice, Setting } from "obsidian";
+import {
+    testFasterWhisper,
+    testLlamaCli,
+    testLlamaServer,
+    testWhisperCli,
+    testWhisperServer,
+    testYtDlp,
+} from "./pipeline";
 
 export type SttEngineType = "whisper-cli" | "whisper-server" | "faster-whisper";
 export type LlmEngineMode = "llama-server" | "llama-cli";
+export type LlamaMtpMode = "builtin" | "separate" | "off";
 
 export interface TranscribeSettings {
     enabled: boolean;
@@ -16,8 +25,13 @@ export interface TranscribeSettings {
     fasterWhisperModel: string;
     fasterWhisperComputeType: "float16" | "int8" | "int8_float16";
     llmMode: LlmEngineMode;
+    llamaServerPath: string;
+    llamaServerAutoManage: boolean;
     llamaCliPath: string;
     llamaModelPath: string;
+    llamaMtpMode: LlamaMtpMode;
+    llamaMtpModelPath: string;
+    llamaMtpMax: number;
     llamaServerUrl: string;
     llamaNgl: number;
     llamaFlashAttn: boolean;
@@ -32,7 +46,7 @@ export const DEFAULT_HIGHLIGHT_PROMPT =
 
 export const DEFAULT_TRANSCRIBE_SETTINGS: TranscribeSettings = {
     enabled: true,
-    targetFolder: "Inbox",
+    targetFolder: "",
     ytDlpPath: "yt-dlp",
     sttEngine: "whisper-cli",
     whisperCliPath: "whisper-cli.exe",
@@ -43,8 +57,13 @@ export const DEFAULT_TRANSCRIBE_SETTINGS: TranscribeSettings = {
     fasterWhisperModel: "large-v3-turbo",
     fasterWhisperComputeType: "float16",
     llmMode: "llama-server",
+    llamaServerPath: "llama-server.exe",
+    llamaServerAutoManage: true,
     llamaCliPath: "llama-cli.exe",
     llamaModelPath: "",
+    llamaMtpMode: "builtin",
+    llamaMtpModelPath: "",
+    llamaMtpMax: 4,
     llamaServerUrl: "http://127.0.0.1:8080",
     llamaNgl: 999,
     llamaFlashAttn: true,
@@ -79,6 +98,11 @@ export function normalizeTranscribeSettings(
 
     const llmMode: LlmEngineMode = data?.llmMode === "llama-cli" ? "llama-cli" : "llama-server";
 
+    const llamaMtpMode: LlamaMtpMode =
+        data?.llamaMtpMode === "separate" || data?.llamaMtpMode === "off"
+            ? data.llamaMtpMode
+            : "builtin";
+
     const computeType: "float16" | "int8" | "int8_float16" =
         data?.fasterWhisperComputeType === "int8" || data?.fasterWhisperComputeType === "int8_float16"
             ? data.fasterWhisperComputeType
@@ -86,11 +110,12 @@ export function normalizeTranscribeSettings(
 
     const folder = String(data?.targetFolder ?? DEFAULT_TRANSCRIBE_SETTINGS.targetFolder)
         .trim()
+        .replace(/\\/g, "/")
         .replace(/^\/+|\/+$/g, "");
 
     return {
         enabled: data?.enabled ?? DEFAULT_TRANSCRIBE_SETTINGS.enabled,
-        targetFolder: folder || DEFAULT_TRANSCRIBE_SETTINGS.targetFolder,
+        targetFolder: folder,
         ytDlpPath: String(data?.ytDlpPath ?? DEFAULT_TRANSCRIBE_SETTINGS.ytDlpPath).trim() || "yt-dlp",
         sttEngine,
         whisperCliPath:
@@ -108,9 +133,15 @@ export function normalizeTranscribeSettings(
             "large-v3-turbo",
         fasterWhisperComputeType: computeType,
         llmMode,
+        llamaServerPath:
+            String(data?.llamaServerPath ?? DEFAULT_TRANSCRIBE_SETTINGS.llamaServerPath).trim() || "llama-server.exe",
+        llamaServerAutoManage: data?.llamaServerAutoManage ?? DEFAULT_TRANSCRIBE_SETTINGS.llamaServerAutoManage,
         llamaCliPath:
             String(data?.llamaCliPath ?? DEFAULT_TRANSCRIBE_SETTINGS.llamaCliPath).trim() || "llama-cli.exe",
         llamaModelPath: String(data?.llamaModelPath ?? "").trim(),
+        llamaMtpMode,
+        llamaMtpModelPath: String(data?.llamaMtpModelPath ?? "").trim(),
+        llamaMtpMax: toInt(data?.llamaMtpMax, DEFAULT_TRANSCRIBE_SETTINGS.llamaMtpMax, 1, 16),
         llamaServerUrl:
             String(data?.llamaServerUrl ?? DEFAULT_TRANSCRIBE_SETTINGS.llamaServerUrl)
                 .trim()
@@ -131,6 +162,27 @@ export class TranscribeSettingsRenderer {
         this.plugin = plugin;
     }
 
+    private runTestWithButton(
+        buttonEl: HTMLButtonElement,
+        fn: () => Promise<{ ok: boolean; message: string }>,
+    ): void {
+        const originalText = buttonEl.textContent ?? "Test";
+        buttonEl.disabled = true;
+        buttonEl.textContent = "Testing...";
+
+        void fn()
+            .then((res) => {
+                new Notice(res.ok ? `OK: ${res.message}` : `Failed: ${res.message}`, 7000);
+            })
+            .catch((err) => {
+                new Notice(`Test error: ${err instanceof Error ? err.message : String(err)}`, 7000);
+            })
+            .finally(() => {
+                buttonEl.disabled = false;
+                buttonEl.textContent = originalText;
+            });
+    }
+
     render(containerEl: HTMLElement, rerender: () => void): void {
         const cfg = this.plugin.settings.transcribe;
 
@@ -145,22 +197,22 @@ export class TranscribeSettingsRenderer {
             );
 
         new Setting(containerEl)
-            .setName("Target folder for synthesis notes")
-            .setDesc("Vault folder where distilled notes are created (default: Inbox).")
+            .setName("Default folder")
+            .setDesc("Vault folder where synthesis notes are created. Leave empty for vault root.")
             .addText((text) => {
                 text.inputEl.addClass("wop-responsive-input");
                 return text
-                    .setPlaceholder("Inbox")
+                    .setPlaceholder("Leave empty for vault root")
                     .setValue(cfg.targetFolder)
                     .onChange(async (value) => {
-                        cfg.targetFolder = value.trim().replace(/^\/+|\/+$/g, "") || "Inbox";
+                        cfg.targetFolder = value.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
                         await this.plugin.saveSettings();
                     });
             });
 
         new Setting(containerEl)
             .setName("yt-dlp executable path")
-            .setDesc("Full path or command name for yt-dlp (e.g. C:\\tools\\yt-dlp.exe).")
+            .setDesc("Full path or command name for yt-dlp (e.g. C:\\tools\\yt-dlp.exe). Test also verifies ffmpeg.")
             .addText((text) => {
                 text.inputEl.addClass("wop-responsive-input");
                 return text
@@ -170,7 +222,12 @@ export class TranscribeSettingsRenderer {
                         cfg.ytDlpPath = value.trim() || "yt-dlp";
                         await this.plugin.saveSettings();
                     });
-            });
+            })
+            .addButton((btn) =>
+                btn.setButtonText("Test").onClick(() => {
+                    this.runTestWithButton(btn.buttonEl, () => testYtDlp(cfg));
+                }),
+            );
 
         containerEl.createEl("h4", { text: "Speech-to-Text Engine" });
 
@@ -193,6 +250,7 @@ export class TranscribeSettingsRenderer {
         if (cfg.sttEngine === "whisper-cli") {
             new Setting(containerEl)
                 .setName("whisper-cli executable path")
+                .setDesc("Test verifies both whisper-cli executable and the configured GGML/GGUF model file.")
                 .addText((text) => {
                     text.inputEl.addClass("wop-responsive-input");
                     return text
@@ -202,7 +260,12 @@ export class TranscribeSettingsRenderer {
                             cfg.whisperCliPath = value.trim();
                             await this.plugin.saveSettings();
                         });
-                });
+                })
+                .addButton((btn) =>
+                    btn.setButtonText("Test").onClick(() => {
+                        this.runTestWithButton(btn.buttonEl, () => testWhisperCli(cfg));
+                    }),
+                );
 
             new Setting(containerEl)
                 .setName("whisper GGML/GGUF model path")
@@ -229,11 +292,16 @@ export class TranscribeSettingsRenderer {
                             cfg.whisperServerUrl = value.trim();
                             await this.plugin.saveSettings();
                         });
-                });
+                })
+                .addButton((btn) =>
+                    btn.setButtonText("Test").onClick(() => {
+                        this.runTestWithButton(btn.buttonEl, () => testWhisperServer(cfg));
+                    }),
+                );
         } else {
             new Setting(containerEl)
                 .setName("Python executable path")
-                .setDesc("Python environment where faster-whisper is installed.")
+                .setDesc("Python environment where faster-whisper is installed. Test verifies package and CUDA devices.")
                 .addText((text) => {
                     text.inputEl.addClass("wop-responsive-input");
                     return text
@@ -243,7 +311,12 @@ export class TranscribeSettingsRenderer {
                             cfg.fasterWhisperPythonPath = value.trim() || "python";
                             await this.plugin.saveSettings();
                         });
-                });
+                })
+                .addButton((btn) =>
+                    btn.setButtonText("Test").onClick(() => {
+                        this.runTestWithButton(btn.buttonEl, () => testFasterWhisper(cfg));
+                    }),
+                );
 
             new Setting(containerEl)
                 .setName("faster-whisper model")
@@ -289,10 +362,10 @@ export class TranscribeSettingsRenderer {
 
         new Setting(containerEl)
             .setName("llama.cpp execution mode")
-            .setDesc("Use persistent llama-server.exe for zero cold-start latency, or spawn llama-cli.exe per job.")
+            .setDesc("Server mode supports MTP (--draft-max 4) and on-demand start/stop for clean VRAM release.")
             .addDropdown((dropdown) =>
                 dropdown
-                    .addOption("llama-server", "llama-server.exe (HTTP API)")
+                    .addOption("llama-server", "llama-server.exe (Recommended, MTP supported)")
                     .addOption("llama-cli", "llama-cli.exe (Subprocess)")
                     .setValue(cfg.llmMode)
                     .onChange(async (value) => {
@@ -304,7 +377,37 @@ export class TranscribeSettingsRenderer {
 
         if (cfg.llmMode === "llama-server") {
             new Setting(containerEl)
+                .setName("llama-server executable path")
+                .setDesc("Path to llama-server.exe. Used when auto-managing the server lifecycle and for testing.")
+                .addText((text) => {
+                    text.inputEl.addClass("wop-responsive-input");
+                    return text
+                        .setPlaceholder("C:\\path\\to\\llama-server.exe")
+                        .setValue(cfg.llamaServerPath)
+                        .onChange(async (value) => {
+                            cfg.llamaServerPath = value.trim();
+                            await this.plugin.saveSettings();
+                        });
+                })
+                .addButton((btn) =>
+                    btn.setButtonText("Test").onClick(() => {
+                        this.runTestWithButton(btn.buttonEl, () => testLlamaServer(cfg));
+                    }),
+                );
+
+            new Setting(containerEl)
+                .setName("Auto-start & stop llama-server per job")
+                .setDesc("Launch llama-server.exe on demand with the model below and kill its process tree when done to free VRAM.")
+                .addToggle((toggle) =>
+                    toggle.setValue(cfg.llamaServerAutoManage).onChange(async (value) => {
+                        cfg.llamaServerAutoManage = value;
+                        await this.plugin.saveSettings();
+                    }),
+                );
+
+            new Setting(containerEl)
                 .setName("llama-server base URL")
+                .setDesc("Host and port for llama-server (used directly if already running, or bound when auto-started).")
                 .addText((text) => {
                     text.inputEl.addClass("wop-responsive-input");
                     return text
@@ -327,67 +430,154 @@ export class TranscribeSettingsRenderer {
                             cfg.llamaCliPath = value.trim();
                             await this.plugin.saveSettings();
                         });
-                });
-
-            new Setting(containerEl)
-                .setName("GGUF model path")
-                .addText((text) => {
-                    text.inputEl.addClass("wop-responsive-input");
-                    return text
-                        .setPlaceholder("C:\\models\\qwen2.5-7b-instruct-q4_k_m.gguf")
-                        .setValue(cfg.llamaModelPath)
-                        .onChange(async (value) => {
-                            cfg.llamaModelPath = value.trim();
-                            await this.plugin.saveSettings();
-                        });
-                });
-
-            new Setting(containerEl)
-                .setName("GPU layers (-ngl)")
-                .addText((text) =>
-                    text.setValue(String(cfg.llamaNgl)).onChange(async (value) => {
-                        cfg.llamaNgl = toInt(value, 999, 0, 999);
-                        await this.plugin.saveSettings();
-                    }),
-                );
-
-            new Setting(containerEl)
-                .setName("Flash attention (-fa on)")
-                .addToggle((toggle) =>
-                    toggle.setValue(cfg.llamaFlashAttn).onChange(async (value) => {
-                        cfg.llamaFlashAttn = value;
-                        await this.plugin.saveSettings();
-                    }),
-                );
-
-            new Setting(containerEl)
-                .setName("Context window (-c)")
-                .addText((text) =>
-                    text.setValue(String(cfg.llamaContextSize)).onChange(async (value) => {
-                        cfg.llamaContextSize = toInt(value, 16384, 2048, 131072);
-                        await this.plugin.saveSettings();
-                    }),
-                );
-
-            new Setting(containerEl)
-                .setName("CPU physical threads (-t)")
-                .addText((text) =>
-                    text.setValue(String(cfg.llamaThreads)).onChange(async (value) => {
-                        cfg.llamaThreads = toInt(value, 8, 1, 128);
-                        await this.plugin.saveSettings();
+                })
+                .addButton((btn) =>
+                    btn.setButtonText("Test").onClick(() => {
+                        this.runTestWithButton(btn.buttonEl, () => testLlamaCli(cfg));
                     }),
                 );
         }
 
         new Setting(containerEl)
-            .setName("Highlight batch size (sentences)")
-            .setDesc("Number of sentences scored per llama.cpp batch (50–100 recommended).")
-            .addText((text) =>
-                text.setValue(String(cfg.highlightBatchSize)).onChange(async (value) => {
-                    cfg.highlightBatchSize = toInt(value, 80, 20, 200);
+            .setName("Main GGUF model path")
+            .setDesc("Path to the GGUF model used by llama-server / llama-cli.")
+            .addText((text) => {
+                text.inputEl.addClass("wop-responsive-input");
+                return text
+                    .setPlaceholder("C:\\models\\model-q4_k_m.gguf")
+                    .setValue(cfg.llamaModelPath)
+                    .onChange(async (value) => {
+                        cfg.llamaModelPath = value.trim();
+                        await this.plugin.saveSettings();
+                    });
+            });
+
+        if (cfg.llmMode === "llama-server") {
+            new Setting(containerEl)
+                .setName("MTP (multi-token prediction) mode")
+                .setDesc("Choose whether MTP weights are built into the main GGUF or loaded from a separate GGUF file.")
+                .addDropdown((dropdown) =>
+                    dropdown
+                        .addOption("builtin", "Built-in MTP (same GGUF)")
+                        .addOption("separate", "Separate MTP / draft GGUF")
+                        .addOption("off", "Disabled")
+                        .setValue(cfg.llamaMtpMode)
+                        .onChange(async (value) => {
+                            cfg.llamaMtpMode = value as LlamaMtpMode;
+                            await this.plugin.saveSettings();
+                            rerender();
+                        }),
+                );
+
+            if (cfg.llamaMtpMode === "separate") {
+                new Setting(containerEl)
+                    .setName("Separate MTP / draft GGUF path")
+                    .setDesc("Path to the external MTP or draft GGUF passed via -md.")
+                    .addText((text) => {
+                        text.inputEl.addClass("wop-responsive-input");
+                        return text
+                            .setPlaceholder("C:\\models\\model-mtp-draft.gguf")
+                            .setValue(cfg.llamaMtpModelPath)
+                            .onChange(async (value) => {
+                                cfg.llamaMtpModelPath = value.trim();
+                                await this.plugin.saveSettings();
+                            });
+                    });
+            }
+
+            if (cfg.llamaMtpMode !== "off") {
+                new Setting(containerEl)
+                    .setName("MTP n-max (--draft-max)")
+                    .setDesc("Maximum draft/MTP tokens per step (default: 4).")
+                    .addText((text) => {
+                        text.setValue(String(cfg.llamaMtpMax)).onChange(async (value) => {
+                            if (!value.trim()) {
+                                return;
+                            }
+                            cfg.llamaMtpMax = toInt(value, 4, 1, 16);
+                            await this.plugin.saveSettings();
+                        });
+                        text.inputEl.addEventListener("blur", () => {
+                            text.setValue(String(cfg.llamaMtpMax));
+                        });
+                        return text;
+                    });
+            }
+        }
+
+        new Setting(containerEl)
+            .setName("GPU layers (-ngl)")
+            .addText((text) => {
+                text.setValue(String(cfg.llamaNgl)).onChange(async (value) => {
+                    if (!value.trim()) {
+                        return;
+                    }
+                    cfg.llamaNgl = toInt(value, 999, 0, 999);
+                    await this.plugin.saveSettings();
+                });
+                text.inputEl.addEventListener("blur", () => {
+                    text.setValue(String(cfg.llamaNgl));
+                });
+                return text;
+            });
+
+        new Setting(containerEl)
+            .setName("Flash attention (-fa on)")
+            .addToggle((toggle) =>
+                toggle.setValue(cfg.llamaFlashAttn).onChange(async (value) => {
+                    cfg.llamaFlashAttn = value;
                     await this.plugin.saveSettings();
                 }),
             );
+
+        new Setting(containerEl)
+            .setName("Context window (-c)")
+            .addText((text) => {
+                text.setValue(String(cfg.llamaContextSize)).onChange(async (value) => {
+                    if (!value.trim()) {
+                        return;
+                    }
+                    cfg.llamaContextSize = toInt(value, 16384, 2048, 131072);
+                    await this.plugin.saveSettings();
+                });
+                text.inputEl.addEventListener("blur", () => {
+                    text.setValue(String(cfg.llamaContextSize));
+                });
+                return text;
+            });
+
+        new Setting(containerEl)
+            .setName("CPU physical threads (-t)")
+            .addText((text) => {
+                text.setValue(String(cfg.llamaThreads)).onChange(async (value) => {
+                    if (!value.trim()) {
+                        return;
+                    }
+                    cfg.llamaThreads = toInt(value, 8, 1, 128);
+                    await this.plugin.saveSettings();
+                });
+                text.inputEl.addEventListener("blur", () => {
+                    text.setValue(String(cfg.llamaThreads));
+                });
+                return text;
+            });
+
+        new Setting(containerEl)
+            .setName("Highlight batch size (sentences)")
+            .setDesc("Number of sentences scored per llama.cpp batch (50–100 recommended).")
+            .addText((text) => {
+                text.setValue(String(cfg.highlightBatchSize)).onChange(async (value) => {
+                    if (!value.trim()) {
+                        return;
+                    }
+                    cfg.highlightBatchSize = toInt(value, 80, 20, 200);
+                    await this.plugin.saveSettings();
+                });
+                text.inputEl.addEventListener("blur", () => {
+                    text.setValue(String(cfg.highlightBatchSize));
+                });
+                return text;
+            });
 
         new Setting(containerEl)
             .setName("Extraction prompt")
