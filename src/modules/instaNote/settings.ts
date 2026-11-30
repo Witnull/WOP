@@ -99,7 +99,7 @@ export class InstaNoteSettingsRenderer {
             .setName("Default folder")
             .setDesc("Vault folder where newly created Insta Notes are saved. Leave empty for vault root.")
             .addText((text) => {
-                text.inputEl.addClass("wop-responsive-input");
+                text.inputEl.addClass("wop-path-input");
                 return text
                     .setPlaceholder("Leave empty for vault root")
                     .setValue(cfg.defaultFolder)
@@ -113,7 +113,7 @@ export class InstaNoteSettingsRenderer {
             .setName("Default open page")
             .setDesc("Optional note path or name to open automatically when Insta Note launches (e.g. Scratchpad.md).")
             .addText((text) => {
-                text.inputEl.addClass("wop-responsive-input");
+                text.inputEl.addClass("wop-path-input");
                 return text
                     .setPlaceholder("Optional (e.g. Notes/Scratchpad.md)")
                     .setValue(cfg.defaultOpenPage)
@@ -137,7 +137,7 @@ export class InstaNoteSettingsRenderer {
             .setName("New note prefix")
             .setDesc("Filename prefix before the timestamp (e.g. Untitled 2026-11-30 20-38-05.md).")
             .addText((text) => {
-                text.inputEl.addClass("wop-responsive-input");
+                text.inputEl.addClass("wop-path-input");
                 return text
                     .setPlaceholder("Untitled")
                     .setValue(cfg.filenamePrefix)

@@ -1,4 +1,4 @@
-import { Notice, Setting } from "obsidian";
+import { Setting } from "obsidian";
 import variableSeedData from "./defaultRules.json";
 import { uniqueIds as makeUniqueIds } from "../../utils/settings";
 
@@ -47,23 +47,7 @@ function buildDefaultVariableRules(data: VariableSeedData): VariableRuleConfig[]
     }));
 }
 
-function toSeedDataFromRules(rules: VariableRuleConfig[]): VariableSeedData {
-    return {
-        rules: rules.map((rule) => ({
-            pattern: rule.pattern,
-            replacement: rule.replacement,
-        })),
-    };
-}
 
-function readFileAsText(file: File): Promise<string> {
-    return new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result ?? ""));
-        reader.onerror = () => reject(reader.error ?? new Error("Failed to read file"));
-        reader.readAsText(file);
-    });
-}
 
 export const DEFAULT_VARIABLE_PARSER_SETTINGS: VariableParserSettings = {
     enabled: true,
@@ -167,70 +151,5 @@ export class VariableParserSettingsRenderer {
                     }),
                 );
         });
-
-        new Setting(panelEl)
-            .setName("Import or export rules")
-            .setDesc("Import rules from JSON or export current rules as JSON.")
-            .addButton((button) =>
-                button.setButtonText("Export JSON").onClick(() => {
-                    this.exportRulesJson();
-                }),
-            )
-            .addButton((button) =>
-                button.setButtonText("Import JSON").onClick(() => {
-                    this.importRulesJson(refresh);
-                }),
-            );
-    }
-
-    private exportRulesJson(): void {
-        const payload = toSeedDataFromRules(this.plugin.settings.variableParser.rules);
-        const data = JSON.stringify(payload, null, 2);
-        const blob = new Blob([data], { type: "application/json" });
-        const url = URL.createObjectURL(blob);
-        const link = document.createElement("a");
-        link.href = url;
-        link.download = "variable-parser-rules.json";
-        document.body.appendChild(link);
-        link.click();
-        link.remove();
-        URL.revokeObjectURL(url);
-        new Notice("Exported variable parser rules.");
-    }
-
-    private importRulesJson(refresh: () => void): void {
-        const input = document.createElement("input");
-        input.type = "file";
-        input.accept = ".json,application/json";
-
-        input.addEventListener("change", () => {
-            const file = input.files?.[0];
-            if (!file) {
-                return;
-            }
-
-            void (async () => {
-                try {
-                    const raw = await readFileAsText(file);
-                    const parsed = JSON.parse(raw) as Partial<VariableSeedData>;
-                    if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.rules)) {
-                        new Notice("Invalid variable parser JSON format.");
-                        return;
-                    }
-
-                    this.plugin.settings.variableParser.rules = buildDefaultVariableRules({
-                        rules: parsed.rules,
-                    });
-                    this.plugin.settings.variableParser = normalizeVariableParserSettings(this.plugin.settings.variableParser);
-                    await this.plugin.saveSettings();
-                    refresh();
-                    new Notice("Imported variable parser rules.");
-                } catch {
-                    new Notice("Failed to import variable parser rules.");
-                }
-            })();
-        });
-
-        input.click();
     }
 }

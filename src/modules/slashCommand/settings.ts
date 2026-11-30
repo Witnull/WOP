@@ -49,32 +49,6 @@ function toSafeId(value: string, fallback: string): string {
 }
 
 
-function readFileAsText(file: File): Promise<string> {
-    return new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result ?? ""));
-        reader.onerror = () => reject(reader.error ?? new Error("Failed to read file"));
-        reader.readAsText(file);
-    });
-}
-
-function toSeedDataFromGroup(group: TriggerGroupConfig): SlashSeedData {
-    const commands = group.commands.reduce<Record<string, SlashSeedCommand>>((acc, command, index) => {
-        const key = toSafeId(command.command || command.id, `command-${index + 1}`);
-        acc[key] = {
-            command: command.command,
-            alias: command.alias?.trim() ? command.alias : null,
-            value: command.value,
-        };
-        return acc;
-    }, {});
-
-    return {
-        hotKey: group.trigger,
-        commands,
-    };
-}
-
 export function buildDefaultSlashCommands(data: SlashSeedData): SlashCommandConfig[] {
     const entries = Object.values(data.commands);
 
@@ -168,14 +142,14 @@ export class SlashModuleSettingsRenderer {
                     this.plugin.settings.slash.triggerGroups.push({
                         id: nextId,
                         trigger: nextTrigger,
-                        enabled: false,
+                        enabled: true,
                         commands: [
                             {
                                 id: `${nextId}-cmd-1`,
                                 command: "new-command",
                                 alias: "",
                                 value: "",
-                                enabled: false,
+                                enabled: true,
                             },
                         ],
                     });
@@ -362,84 +336,5 @@ export class SlashModuleSettingsRenderer {
                     refresh();
                 }),
             );
-
-        new Setting(panelEl)
-            .setName("Import or export config")
-            .setDesc("Import commands into this group or export this group as JSON.")
-            .addButton((button) =>
-                button.setButtonText("Export JSON").onClick(() => {
-                    this.exportGroupDataJson(group, groupIndex);
-                }),
-            )
-            .addButton((button) =>
-                button.setButtonText("Import JSON").onClick(() => {
-                    this.importGroupDataJson(group, refresh);
-                }),
-            );
-    }
-
-    private exportGroupDataJson(group: TriggerGroupConfig, groupIndex: number): void {
-        const payload = toSeedDataFromGroup(group);
-        const data = JSON.stringify(payload, null, 2);
-        const blob = new Blob([data], { type: "application/json" });
-        const url = URL.createObjectURL(blob);
-        const link = document.createElement("a");
-        const safeGroup = toSafeId(group.id, `group-${groupIndex + 1}`);
-        link.href = url;
-        link.download = `${safeGroup}-data.json`;
-        document.body.appendChild(link);
-        link.click();
-        link.remove();
-        URL.revokeObjectURL(url);
-        new Notice("Exported group data.json.");
-    }
-
-    private importGroupDataJson(group: TriggerGroupConfig, refresh: () => void): void {
-        const input = document.createElement("input");
-        input.type = "file";
-        input.accept = ".json,application/json";
-
-        input.addEventListener("change", () => {
-            const file = input.files?.[0];
-            if (!file) {
-                return;
-            }
-
-            void (async () => {
-                try {
-                    const raw = await readFileAsText(file);
-                    const parsed = JSON.parse(raw) as Partial<SlashSeedData>;
-                    if (!parsed || typeof parsed !== "object" || !parsed.commands || typeof parsed.commands !== "object") {
-                        new Notice("Invalid data.json format.");
-                        return;
-                    }
-
-                    const importedCommands = buildDefaultSlashCommands({
-                        hotKey: String(parsed.hotKey ?? (group.trigger || "/")),
-                        commands: parsed.commands as Record<string, SlashSeedCommand>,
-                    });
-
-                    group.commands = importedCommands;
-                    const importedTrigger = String(parsed.hotKey ?? "").slice(0, 1);
-                    if (importedTrigger) {
-                        const alreadyUsed = this.plugin.settings.slash.triggerGroups.some(
-                            (entry) => entry.id !== group.id && entry.trigger === importedTrigger,
-                        );
-                        if (!alreadyUsed) {
-                            group.trigger = importedTrigger;
-                        }
-                    }
-
-                    this.plugin.settings.slash = normalizeSlashSettings(this.plugin.settings.slash);
-                    await this.plugin.saveSettings();
-                    refresh();
-                    new Notice("Imported data.json into this group.");
-                } catch {
-                    new Notice("Failed to import JSON.");
-                }
-            })();
-        });
-
-        input.click();
     }
 }

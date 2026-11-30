@@ -69,7 +69,7 @@ export class MagicWikilinkSettingsRenderer {
             .setName("Minimum chars for suggestions")
             .setDesc("How many characters are needed before the suggestion popup appears (1–12).")
             .addText((text) => {
-                text.inputEl.addClass("wop-responsive-input");
+                text.inputEl.addClass("wop-path-input");
                 text.setPlaceholder("2")
                     .setValue(String(this.plugin.settings.magicWikilink.minCharsForSuggest))
                     .onChange(async (value) => {
@@ -93,7 +93,7 @@ export class MagicWikilinkSettingsRenderer {
             .setName("Maximum suggestions")
             .setDesc("Maximum wikilink suggestions shown in the popup (1–20).")
             .addText((text) => {
-                text.inputEl.addClass("wop-responsive-input");
+                text.inputEl.addClass("wop-path-input");
                 text.setPlaceholder("8")
                     .setValue(String(this.plugin.settings.magicWikilink.maxSuggestions))
                     .onChange(async (value) => {
@@ -127,7 +127,7 @@ export class MagicWikilinkSettingsRenderer {
             .setName("New note folder")
             .setDesc("Fallback folder when source-note location cannot be resolved. Leave empty to use vault root.")
             .addText((text) => {
-                text.inputEl.addClass("wop-responsive-input");
+                text.inputEl.addClass("wop-path-input");
                 return text
                     .setPlaceholder("")
                     .setValue(this.plugin.settings.magicWikilink.newNoteFolder)

@@ -66,11 +66,9 @@ function rootFolderPath(path: string): string {
 
 function hashString(value: string): number {
     let hash = 0;
-
     for (let index = 0; index < value.length; index += 1) {
         hash = ((hash << 5) - hash + value.charCodeAt(index)) | 0;
     }
-
     return hash >>> 0;
 }
 
@@ -80,7 +78,6 @@ function hashRatio(value: string): number {
 
 function hexToRgb(value: string): RgbColor | null {
     const hex = value.trim().replace(/^#/, "");
-
     if (!/^[0-9a-fA-F]{3}$|^[0-9a-fA-F]{6}$/.test(hex)) {
         return null;
     }
@@ -102,9 +99,38 @@ function hexToRgb(value: string): RgbColor | null {
 
 function rgbToHex(color: RgbColor): string {
     const toHex = (component: number): string =>
-        clamp(component, 0, 255).toString(16).padStart(2, "0");
-
+        clamp(Math.round(component), 0, 255).toString(16).padStart(2, "0");
     return `#${toHex(color.red)}${toHex(color.green)}${toHex(color.blue)}`;
+}
+
+function rgbToHsl(color: RgbColor): HslColor {
+    const r = color.red / 255;
+    const g = color.green / 255;
+    const b = color.blue / 255;
+    const max = Math.max(r, g, b);
+    const min = Math.min(r, g, b);
+    const delta = max - min;
+    const lightness = (max + min) / 2;
+
+    let hue = 0;
+    let saturation = 0;
+
+    if (delta !== 0) {
+        saturation = delta / (1 - Math.abs(2 * lightness - 1));
+        if (max === r) {
+            hue = 60 * (((g - b) / delta) % 6);
+        } else if (max === g) {
+            hue = 60 * ((b - r) / delta + 2);
+        } else {
+            hue = 60 * ((r - g) / delta + 4);
+        }
+    }
+
+    return {
+        hue: (hue + 360) % 360,
+        saturation: saturation * 100,
+        lightness: lightness * 100,
+    };
 }
 
 function hslToRgb(color: HslColor): RgbColor {
@@ -141,7 +167,6 @@ function hslToRgb(color: HslColor): RgbColor {
     }
 
     const match = lightness - chroma / 2;
-
     return {
         red: Math.round((red + match) * 255),
         green: Math.round((green + match) * 255),
@@ -149,13 +174,11 @@ function hslToRgb(color: HslColor): RgbColor {
     };
 }
 
-function applyOpacity(hex: string, opacity: number): string {
+export function applyColorOpacity(hex: string, opacity: number): string {
     const rgb = hexToRgb(hex);
-
     if (!rgb) {
         return hex;
     }
-
     return `rgba(${rgb.red}, ${rgb.green}, ${rgb.blue}, ${clamp(opacity, 0, 1).toFixed(2)})`;
 }
 
@@ -163,23 +186,24 @@ function safeBackgroundColor(color: HslColor): string {
     return rgbToHex(
         hslToRgb({
             hue: color.hue,
-            saturation: clamp(
-                color.saturation,
-                SAFE_BG_SATURATION.min,
-                SAFE_BG_SATURATION.max,
-            ),
-            lightness: clamp(
-                color.lightness,
-                SAFE_BG_LIGHTNESS.min,
-                SAFE_BG_LIGHTNESS.max,
-            ),
+            saturation: clamp(color.saturation, SAFE_BG_SATURATION.min, SAFE_BG_SATURATION.max),
+            lightness: clamp(color.lightness, SAFE_BG_LIGHTNESS.min, SAFE_BG_LIGHTNESS.max),
         }),
     );
+}
+
+export function generateRandomFolderColor(): string {
+    return safeBackgroundColor({
+        hue: Math.floor(Math.random() * 360),
+        saturation: SAFE_BG_SATURATION.min + Math.random() * (SAFE_BG_SATURATION.max - SAFE_BG_SATURATION.min),
+        lightness: SAFE_BG_LIGHTNESS.min + Math.random() * (SAFE_BG_LIGHTNESS.max - SAFE_BG_LIGHTNESS.min),
+    });
 }
 
 export class FileTreeColoringModule {
     private observer: MutationObserver | null = null;
     private scheduled = false;
+    private pendingInitSave = false;
 
     private readonly folderColorCache = new Map<string, string>();
     private readonly textColorCache = new Map<string, string>();
@@ -188,6 +212,7 @@ export class FileTreeColoringModule {
 
     register(): void {
         this.plugin.app.workspace.onLayoutReady(() => {
+            this.initializeMissingTopLevelColors();
             this.refresh();
         });
         this.plugin.registerEvent(
@@ -202,14 +227,12 @@ export class FileTreeColoringModule {
     destroy(): void {
         this.stopObserver();
         this.clearStyles();
-
         this.folderColorCache.clear();
         this.textColorCache.clear();
     }
 
     refresh(): void {
         this.stopObserver();
-
         this.folderColorCache.clear();
         this.textColorCache.clear();
 
@@ -222,14 +245,46 @@ export class FileTreeColoringModule {
         this.startObserver();
     }
 
+    /**
+     * Ensures every top-level folder has a fixed saved hex color (random only on first-time init).
+     */
+    initializeMissingTopLevelColors(): void {
+        const colors = this.plugin.settings.fileTreeColoring.folderColors;
+        const seeds = this.plugin.settings.fileTreeColoring.folderSeeds;
+        let changed = false;
+
+        const topFolders = this.plugin.app.vault
+            .getRoot()
+            .children.filter((child): child is TFolder => child instanceof TFolder);
+
+        for (const folder of topFolders) {
+            const key = normalizePath(folder.path);
+            if (!key || colors[key]) {
+                continue;
+            }
+            // Migrate legacy seed deterministically if present, otherwise pick a random initial color once.
+            const legacySeed = seeds[key];
+            colors[key] = legacySeed
+                ? safeBackgroundColor(this.createBaseHsl(`${key}:${legacySeed}`))
+                : generateRandomFolderColor();
+            changed = true;
+        }
+
+        if (changed) {
+            void this.plugin.saveSettings();
+        }
+    }
+
     getMainFolderColor(folderPath: string): string {
         const normalized = normalizePath(folderPath);
-
         if (!normalized) {
             return safeBackgroundColor(this.createBaseHsl("root"));
         }
-
         return this.getFolderColor(normalized);
+    }
+
+    getFolderTextColor(folderPath: string): string {
+        return this.getTextColor(folderPath);
     }
 
     private startObserver(): void {
@@ -246,7 +301,6 @@ export class FileTreeColoringModule {
             this.scheduleApply();
         });
 
-        // Observe only file-explorer containers instead of document.body to avoid editor typing overhead.
         containers.forEach((container) => {
             this.observer?.observe(container, {
                 childList: true,
@@ -265,9 +319,7 @@ export class FileTreeColoringModule {
         if (this.scheduled) {
             return;
         }
-
         this.scheduled = true;
-
         window.requestAnimationFrame(() => {
             this.scheduled = false;
             this.applyToVisibleItems();
@@ -276,7 +328,6 @@ export class FileTreeColoringModule {
 
     private applyToVisibleItems(): void {
         const items = document.querySelectorAll<HTMLElement>(FILE_EXPLORER_SELECTOR);
-
         items.forEach((item) => {
             this.applyToItem(item);
         });
@@ -284,14 +335,8 @@ export class FileTreeColoringModule {
 
     private clearStyles(): void {
         const items = document.querySelectorAll<HTMLElement>(FILE_EXPLORER_SELECTOR);
-
         items.forEach((item) => {
-            item.classList.remove(
-                "wop-filetree-colored",
-                "wop-filetree-folder",
-                "wop-filetree-note",
-            );
-
+            item.classList.remove("wop-filetree-colored", "wop-filetree-folder", "wop-filetree-note");
             item.style.removeProperty("--wop-filetree-bg");
             item.style.removeProperty("--wop-filetree-text");
         });
@@ -299,13 +344,11 @@ export class FileTreeColoringModule {
 
     private applyToItem(item: HTMLElement): void {
         const path = this.resolveItemPath(item);
-
         if (!path) {
             return;
         }
 
         const abstractFile = this.plugin.app.vault.getAbstractFileByPath(path);
-
         if (!abstractFile) {
             return;
         }
@@ -322,7 +365,6 @@ export class FileTreeColoringModule {
 
     private applyFolderStyle(item: HTMLElement, folderPath: string): void {
         const color = this.getFolderColor(folderPath);
-
         this.applyElementStyle(item, {
             background: color,
             text: this.getTextColor(folderPath),
@@ -332,13 +374,12 @@ export class FileTreeColoringModule {
 
     private applyFileStyle(item: HTMLElement, file: TFile): void {
         const parentPath = normalizePath(file.parent?.path ?? "");
-        const color = parentPath
-            ? this.getFolderColor(parentPath)
-            : this.getRootFileColor(file.path);
+        const color = parentPath ? this.getFolderColor(parentPath) : this.getRootFileColor(file.path);
+        const text = parentPath ? this.getTextColor(parentPath) : this.getTextColor(file.path);
 
         this.applyElementStyle(item, {
             background: color,
-            text: this.getTextColor(file.path),
+            text,
             className: "wop-filetree-note",
         });
     }
@@ -352,16 +393,14 @@ export class FileTreeColoringModule {
         },
     ): void {
         const opacity = this.plugin.settings.fileTreeColoring.backgroundOpacity;
-
         item.classList.remove("wop-filetree-folder", "wop-filetree-note");
         item.classList.add("wop-filetree-colored", options.className);
-        item.style.setProperty("--wop-filetree-bg", applyOpacity(options.background, opacity));
+        item.style.setProperty("--wop-filetree-bg", applyColorOpacity(options.background, opacity));
         item.style.setProperty("--wop-filetree-text", options.text);
     }
 
     private resolveItemPath(item: HTMLElement): string | null {
         const directPath = item.getAttribute("data-path")?.trim();
-
         if (directPath) {
             return directPath;
         }
@@ -376,7 +415,6 @@ export class FileTreeColoringModule {
 
     private getFolderColor(folderPath: string): string {
         const normalized = normalizePath(folderPath);
-
         const cached = this.folderColorCache.get(normalized);
         if (cached) {
             return cached;
@@ -384,17 +422,55 @@ export class FileTreeColoringModule {
 
         const depth = folderDepth(normalized);
         const rootPath = rootFolderPath(normalized) || "root";
+        const colors = this.plugin.settings.fileTreeColoring.folderColors;
 
-        const seedOverride = this.plugin.settings.fileTreeColoring.folderSeeds[rootPath];
-        const seed = seedOverride ? `${rootPath}:${seedOverride}` : rootPath;
+        let baseHex = colors[rootPath];
+        if (!baseHex) {
+            // First-time init for a newly created folder: assign once and persist as fixed.
+            const legacySeed = this.plugin.settings.fileTreeColoring.folderSeeds[rootPath];
+            baseHex = legacySeed
+                ? safeBackgroundColor(this.createBaseHsl(`${rootPath}:${legacySeed}`))
+                : generateRandomFolderColor();
+            if (rootPath !== "root") {
+                colors[rootPath] = baseHex;
+                this.scheduleInitSave();
+            }
+        }
 
-        const base = this.createBaseHsl(seed);
-        const adjusted =
-            depth === 0 ? base : this.createNestedFolderColor(base, normalized, depth);
+        let result = baseHex;
+        if (depth > 0) {
+            const rgb = hexToRgb(baseHex);
+            if (rgb) {
+                const baseHsl = rgbToHsl(rgb);
+                // Smooth deterministic shade shift per nesting depth from the fixed parent color.
+                const lightnessStep = Math.min(24, depth * 6);
+                const adjustedLightness =
+                    baseHsl.lightness > 45
+                        ? clamp(baseHsl.lightness - lightnessStep, 20, 80)
+                        : clamp(baseHsl.lightness + lightnessStep, 20, 80);
+                result = rgbToHex(
+                    hslToRgb({
+                        hue: baseHsl.hue,
+                        saturation: clamp(baseHsl.saturation - depth * 3, 20, 95),
+                        lightness: adjustedLightness,
+                    }),
+                );
+            }
+        }
 
-        const result = safeBackgroundColor(adjusted);
         this.folderColorCache.set(normalized, result);
         return result;
+    }
+
+    private scheduleInitSave(): void {
+        if (this.pendingInitSave) {
+            return;
+        }
+        this.pendingInitSave = true;
+        window.setTimeout(() => {
+            this.pendingInitSave = false;
+            void this.plugin.saveSettings();
+        }, 400);
     }
 
     private createBaseHsl(seed: string): HslColor {
@@ -409,25 +485,6 @@ export class FileTreeColoringModule {
         };
     }
 
-    private createNestedFolderColor(base: HslColor, folderPath: string, depth: number): HslColor {
-        const saturationOffset = (hashRatio(`${folderPath}:sat-offset`) - 0.5) * 10;
-        const lightnessDrop = clamp(5 + hashRatio(`${folderPath}:light-drop`) * 7, 4, 12) * depth;
-
-        return {
-            hue: base.hue,
-            saturation: clamp(
-                base.saturation + saturationOffset,
-                SAFE_BG_SATURATION.min,
-                SAFE_BG_SATURATION.max,
-            ),
-            lightness: clamp(
-                base.lightness - lightnessDrop,
-                SAFE_BG_LIGHTNESS.min,
-                SAFE_BG_LIGHTNESS.max,
-            ),
-        };
-    }
-
     private getRootFileColor(filePath: string): string {
         return safeBackgroundColor(this.createBaseHsl(`root-file:${normalizePath(filePath)}`));
     }
@@ -439,8 +496,14 @@ export class FileTreeColoringModule {
             return cached;
         }
 
-        const configured = this.plugin.settings.fileTreeColoring.textColor.trim() || "#ffffff";
-        this.textColorCache.set(normalized, configured);
-        return configured;
+        const rootPath = rootFolderPath(normalized);
+        const perFolder = rootPath
+            ? this.plugin.settings.fileTreeColoring.folderTextColors[rootPath]?.trim()
+            : "";
+        const resolved =
+            perFolder || this.plugin.settings.fileTreeColoring.textColor.trim() || "#f8fafc";
+
+        this.textColorCache.set(normalized, resolved);
+        return resolved;
     }
 }

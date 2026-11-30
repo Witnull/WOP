@@ -6,19 +6,40 @@
 
 .wop-module-tabs {
     display: flex;
-    gap: 8px;
+    flex-wrap: wrap;
+    gap: 6px;
     margin: 8px 0 12px;
-    overflow-x: auto;
-    overflow-y: hidden;
-    white-space: nowrap;
-    scrollbar-width: thin;
-    padding-bottom: 2px;
 }
 
 .wop-module-tab {
-    padding: 6px 12px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 11px;
+    border-radius: 8px;
+    border: 1px solid var(--background-modifier-border);
+    background: var(--background-secondary);
+    color: var(--text-normal);
+    font-size: var(--font-ui-small);
     cursor: pointer;
-    flex: 0 0 auto;
+    transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.wop-module-tab:hover {
+    background: var(--background-modifier-hover);
+    border-color: var(--background-modifier-border-hover);
+}
+
+.wop-module-status-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    background: var(--text-faint);
+    flex-shrink: 0;
+}
+
+.wop-module-status-dot.is-on {
+    background: #10b981;
 }
 
 .wop-module-tab.is-active {
@@ -546,4 +567,78 @@
     min-width: 30px;
     text-align: right;
     font-variant-numeric: tabular-nums;
+}
+
+/* ===== Improved Config Input Widths & Dropdown Shade Visibility ===== */
+.wop-path-input {
+    min-width: 220px;
+    width: clamp(220px, 28vw, 380px);
+    font-size: var(--font-ui-small);
+}
+
+.wop-prompt-textarea {
+    min-width: 260px;
+    width: clamp(260px, 34vw, 460px);
+    min-height: 76px;
+    line-height: 1.45;
+    resize: vertical;
+    font-size: var(--font-ui-small);
+}
+
+/* Crisp, high-contrast dropdown & native select shading across dark/light themes */
+.wop-module-panel select.dropdown {
+    background-color: var(--background-primary);
+    color: var(--text-normal);
+    border: 1px solid var(--background-modifier-border-hover);
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.22);
+    border-radius: 6px;
+    padding-right: 28px;
+    min-width: 170px;
+}
+
+.wop-module-panel select.dropdown:hover,
+.wop-module-panel select.dropdown:focus {
+    border-color: var(--interactive-accent);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--interactive-accent) 24%, transparent);
+}
+
+.wop-module-panel select.dropdown option {
+    background-color: var(--background-primary);
+    color: var(--text-normal);
+    padding: 6px 10px;
+}
+
+.wop-instanote-results {
+    background: var(--background-primary);
+    border: 1px solid var(--background-modifier-border-hover);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.38);
+}
+
+.wop-instanote-result-item {
+    border-left: 3px solid transparent;
+}
+
+.wop-instanote-result-item:hover,
+.wop-instanote-result-item.is-selected {
+    background: color-mix(in srgb, var(--interactive-accent) 20%, var(--background-primary));
+    border-left-color: var(--interactive-accent);
+}
+
+/* ===== File Tree Coloring Live Preview & Picker Labels ===== */
+.wop-filetree-live-preview {
+    display: inline-block;
+    margin-top: 4px;
+    padding: 3px 10px;
+    border-radius: 6px;
+    font-size: var(--font-ui-smaller);
+    font-weight: 500;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.wop-picker-label {
+    font-size: var(--font-ui-smaller);
+    color: var(--text-muted);
+    font-weight: 600;
+    margin-left: 6px;
+    margin-right: 2px;
 }

@@ -50,7 +50,7 @@ export class autoFolderNoteAndRenameSettingsRenderer {
             .setName("Default image name format")
             .setDesc("Supported placeholders: {noteName}, {counter}, {date}, {time}.")
             .addText((text) => {
-                text.inputEl.addClass("wop-responsive-input");
+                text.inputEl.addClass("wop-path-input");
                 return text
                     .setValue(settings.imageNameFormat)
                     .setPlaceholder("{noteName}_{counter}")

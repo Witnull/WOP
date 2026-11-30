@@ -1,0 +1,1153 @@
+diff --git a/src/modules/fileTreeColoring/fileTreeColoring.ts b/src/modules/fileTreeColoring/fileTreeColoring.ts
+index 03560dd..bce8dd3 100644
+--- a/src/modules/fileTreeColoring/fileTreeColoring.ts
++++ b/src/modules/fileTreeColoring/fileTreeColoring.ts
+@@ -245,9 +245,6 @@ export class FileTreeColoringModule {
+         this.startObserver();
+     }
+ 
+-    /**
+-     * Ensures every top-level folder has a fixed saved hex color (random only on first-time init).
+-     */
+     initializeMissingTopLevelColors(): void {
+         const colors = this.plugin.settings.fileTreeColoring.folderColors;
+         const seeds = this.plugin.settings.fileTreeColoring.folderSeeds;
+@@ -262,7 +259,6 @@ export class FileTreeColoringModule {
+             if (!key || colors[key]) {
+                 continue;
+             }
+-            // Migrate legacy seed deterministically if present, otherwise pick a random initial color once.
+             const legacySeed = seeds[key];
+             colors[key] = legacySeed
+                 ? safeBackgroundColor(this.createBaseHsl(`${key}:${legacySeed}`))
+@@ -336,8 +332,15 @@ export class FileTreeColoringModule {
+     private clearStyles(): void {
+         const items = document.querySelectorAll<HTMLElement>(FILE_EXPLORER_SELECTOR);
+         items.forEach((item) => {
+-            item.classList.remove("wop-filetree-colored", "wop-filetree-folder", "wop-filetree-note");
++            item.classList.remove(
++                "wop-filetree-colored",
++                "wop-filetree-folder",
++                "wop-filetree-folder-root",
++                "wop-filetree-folder-child",
++                "wop-filetree-note",
++            );
+             item.style.removeProperty("--wop-filetree-bg");
++            item.style.removeProperty("--wop-filetree-accent");
+             item.style.removeProperty("--wop-filetree-text");
+         });
+     }
+@@ -364,11 +367,20 @@ export class FileTreeColoringModule {
+     }
+ 
+     private applyFolderStyle(item: HTMLElement, folderPath: string): void {
++        const depth = folderDepth(folderPath);
+         const color = this.getFolderColor(folderPath);
++        const baseOpacity = this.plugin.settings.fileTreeColoring.backgroundOpacity;
++        // Parent folders get full opacity; child subfolders step down clearly.
++        const effectiveOpacity = depth === 0 ? baseOpacity : clamp(baseOpacity * 0.52, 0.14, 0.65);
++
+         this.applyElementStyle(item, {
+-            background: color,
++            background: applyColorOpacity(color, effectiveOpacity),
++            accent: applyColorOpacity(color, 0.92),
+             text: this.getTextColor(folderPath),
+-            className: "wop-filetree-folder",
++            classes: [
++                "wop-filetree-folder",
++                depth === 0 ? "wop-filetree-folder-root" : "wop-filetree-folder-child",
++            ],
+         });
+     }
+ 
+@@ -376,11 +388,15 @@ export class FileTreeColoringModule {
+         const parentPath = normalizePath(file.parent?.path ?? "");
+         const color = parentPath ? this.getFolderColor(parentPath) : this.getRootFileColor(file.path);
+         const text = parentPath ? this.getTextColor(parentPath) : this.getTextColor(file.path);
++        const baseOpacity = this.plugin.settings.fileTreeColoring.backgroundOpacity;
++        // Notes use a much lighter tint so files are immediately distinct from folders.
++        const noteOpacity = clamp(baseOpacity * 0.22, 0.07, 0.26);
+ 
+         this.applyElementStyle(item, {
+-            background: color,
++            background: applyColorOpacity(color, noteOpacity),
++            accent: applyColorOpacity(color, 0.55),
+             text,
+-            className: "wop-filetree-note",
++            classes: ["wop-filetree-note"],
+         });
+     }
+ 
+@@ -388,14 +404,20 @@ export class FileTreeColoringModule {
+         item: HTMLElement,
+         options: {
+             background: string;
++            accent: string;
+             text: string;
+-            className: string;
++            classes: string[];
+         },
+     ): void {
+-        const opacity = this.plugin.settings.fileTreeColoring.backgroundOpacity;
+-        item.classList.remove("wop-filetree-folder", "wop-filetree-note");
+-        item.classList.add("wop-filetree-colored", options.className);
+-        item.style.setProperty("--wop-filetree-bg", applyColorOpacity(options.background, opacity));
++        item.classList.remove(
++            "wop-filetree-folder",
++            "wop-filetree-folder-root",
++            "wop-filetree-folder-child",
++            "wop-filetree-note",
++        );
++        item.classList.add("wop-filetree-colored", ...options.classes);
++        item.style.setProperty("--wop-filetree-bg", options.background);
++        item.style.setProperty("--wop-filetree-accent", options.accent);
+         item.style.setProperty("--wop-filetree-text", options.text);
+     }
+ 
+@@ -426,7 +448,6 @@ export class FileTreeColoringModule {
+ 
+         let baseHex = colors[rootPath];
+         if (!baseHex) {
+-            // First-time init for a newly created folder: assign once and persist as fixed.
+             const legacySeed = this.plugin.settings.fileTreeColoring.folderSeeds[rootPath];
+             baseHex = legacySeed
+                 ? safeBackgroundColor(this.createBaseHsl(`${rootPath}:${legacySeed}`))
+@@ -442,16 +463,15 @@ export class FileTreeColoringModule {
+             const rgb = hexToRgb(baseHex);
+             if (rgb) {
+                 const baseHsl = rgbToHsl(rgb);
+-                // Smooth deterministic shade shift per nesting depth from the fixed parent color.
+-                const lightnessStep = Math.min(24, depth * 6);
++                const lightnessStep = Math.min(26, depth * 7);
+                 const adjustedLightness =
+                     baseHsl.lightness > 45
+-                        ? clamp(baseHsl.lightness - lightnessStep, 20, 80)
+-                        : clamp(baseHsl.lightness + lightnessStep, 20, 80);
++                        ? clamp(baseHsl.lightness - lightnessStep, 20, 82)
++                        : clamp(baseHsl.lightness + lightnessStep, 20, 82);
+                 result = rgbToHex(
+                     hslToRgb({
+                         hue: baseHsl.hue,
+-                        saturation: clamp(baseHsl.saturation - depth * 3, 20, 95),
++                        saturation: clamp(baseHsl.saturation - depth * 5, 22, 95),
+                         lightness: adjustedLightness,
+                     }),
+                 );
+diff --git a/src/modules/instaNote/instaNote.ts b/src/modules/instaNote/instaNote.ts
+index d5a9bec..0444d99 100644
+--- a/src/modules/instaNote/instaNote.ts
++++ b/src/modules/instaNote/instaNote.ts
+@@ -62,6 +62,27 @@ export class InstaNoteModule {
+             }),
+         );
+ 
++        // Keep saved tab & default page paths synced when Auto Folder Note converts/renames a note.
++        this.plugin.registerEvent(
++            this.plugin.app.vault.on("rename", (file, oldPath) => {
++                if (!(file instanceof TFile)) {
++                    return;
++                }
++                let dirty = false;
++                if (this.plugin.settings.instaNote.lastOpenedNotePath === oldPath) {
++                    this.plugin.settings.instaNote.lastOpenedNotePath = file.path;
++                    dirty = true;
++                }
++                if (this.plugin.settings.instaNote.defaultOpenPage === oldPath) {
++                    this.plugin.settings.instaNote.defaultOpenPage = file.path;
++                    dirty = true;
++                }
++                if (dirty) {
++                    void this.plugin.saveSettings();
++                }
++            }),
++        );
++
+         this.plugin.assistantDot?.registerMode({
+             id: "insta-note",
+             label: "Insta Note",
+diff --git a/src/modules/instaNote/settings.ts b/src/modules/instaNote/settings.ts
+index 79d9eb7..1aab238 100644
+--- a/src/modules/instaNote/settings.ts
++++ b/src/modules/instaNote/settings.ts
+@@ -1,4 +1,5 @@
+-import { Setting } from "obsidian";
++import { App, Setting } from "obsidian";
++import { addVaultFolderPickerSetting, addVaultNotePickerSetting } from "../../utils/vaultPickers";
+ 
+ export interface InstaNoteSettings {
+     enabled: boolean;
+@@ -29,6 +30,7 @@ export const DEFAULT_INSTA_NOTE_SETTINGS: InstaNoteSettings = {
+ };
+ 
+ interface InstaNoteSettingsPluginApi {
++    app: App;
+     settings: {
+         instaNote: InstaNoteSettings;
+     };
+@@ -87,7 +89,7 @@ export class InstaNoteSettingsRenderer {
+ 
+         new Setting(containerEl)
+             .setName("Enable insta note")
+-            .setDesc("Register Insta Note in the floating assistant dot and Command Palette.")
++            .setDesc("Register Insta Note in the floating assistant dot and Command Palette. Supports Auto Folder Note when pasting images.")
+             .addToggle((toggle) =>
+                 toggle.setValue(cfg.enabled).onChange(async (value) => {
+                     cfg.enabled = value;
+@@ -95,33 +97,25 @@ export class InstaNoteSettingsRenderer {
+                 }),
+             );
+ 
+-        new Setting(containerEl)
+-            .setName("Default folder")
+-            .setDesc("Vault folder where newly created Insta Notes are saved. Leave empty for vault root.")
+-            .addText((text) => {
+-                text.inputEl.addClass("wop-path-input");
+-                return text
+-                    .setPlaceholder("Leave empty for vault root")
+-                    .setValue(cfg.defaultFolder)
+-                    .onChange(async (value) => {
+-                        cfg.defaultFolder = cleanVaultPath(value);
+-                        await this.plugin.saveSettings();
+-                    });
+-            });
+-
+-        new Setting(containerEl)
+-            .setName("Default open page")
+-            .setDesc("Optional note path or name to open automatically when Insta Note launches (e.g. Scratchpad.md).")
+-            .addText((text) => {
+-                text.inputEl.addClass("wop-path-input");
+-                return text
+-                    .setPlaceholder("Optional (e.g. Notes/Scratchpad.md)")
+-                    .setValue(cfg.defaultOpenPage)
+-                    .onChange(async (value) => {
+-                        cfg.defaultOpenPage = cleanVaultPath(value);
+-                        await this.plugin.saveSettings();
+-                    });
+-            });
++        addVaultFolderPickerSetting(containerEl, this.plugin.app, {
++            name: "Default folder",
++            desc: "Vault folder where newly created Insta Notes are saved.",
++            value: cfg.defaultFolder,
++            onSelect: async (folderPath) => {
++                cfg.defaultFolder = cleanVaultPath(folderPath);
++                await this.plugin.saveSettings();
++            },
++        });
++
++        addVaultNotePickerSetting(containerEl, this.plugin.app, {
++            name: "Default open page",
++            desc: "Optional note to open automatically when Insta Note launches (used when restore-last-tab is off or empty).",
++            value: cfg.defaultOpenPage,
++            onSelect: async (notePath) => {
++                cfg.defaultOpenPage = cleanVaultPath(notePath);
++                await this.plugin.saveSettings();
++            },
++        });
+ 
+         new Setting(containerEl)
+             .setName("Restore last opened tab")
+diff --git a/src/modules/magicWikilink/settings.ts b/src/modules/magicWikilink/settings.ts
+index a545b7a..54c100e 100644
+--- a/src/modules/magicWikilink/settings.ts
++++ b/src/modules/magicWikilink/settings.ts
+@@ -1,6 +1,8 @@
+-import { Setting } from "obsidian";
++import { App, Setting } from "obsidian";
++import { addVaultFolderPickerSetting } from "../../utils/vaultPickers";
+ 
+ interface MagicWikilinkSettingsPluginApi {
++    app: App;
+     settings: {
+         magicWikilink: MagicWikilinkSettings;
+     };
+@@ -69,7 +71,7 @@ export class MagicWikilinkSettingsRenderer {
+             .setName("Minimum chars for suggestions")
+             .setDesc("How many characters are needed before the suggestion popup appears (1–12).")
+             .addText((text) => {
+-                text.inputEl.addClass("wop-path-input");
++                text.inputEl.addClass("wop-responsive-input");
+                 text.setPlaceholder("2")
+                     .setValue(String(this.plugin.settings.magicWikilink.minCharsForSuggest))
+                     .onChange(async (value) => {
+@@ -93,7 +95,7 @@ export class MagicWikilinkSettingsRenderer {
+             .setName("Maximum suggestions")
+             .setDesc("Maximum wikilink suggestions shown in the popup (1–20).")
+             .addText((text) => {
+-                text.inputEl.addClass("wop-path-input");
++                text.inputEl.addClass("wop-responsive-input");
+                 text.setPlaceholder("8")
+                     .setValue(String(this.plugin.settings.magicWikilink.maxSuggestions))
+                     .onChange(async (value) => {
+@@ -123,18 +125,14 @@ export class MagicWikilinkSettingsRenderer {
+                 }),
+             );
+ 
+-        new Setting(containerEl)
+-            .setName("New note folder")
+-            .setDesc("Fallback folder when source-note location cannot be resolved. Leave empty to use vault root.")
+-            .addText((text) => {
+-                text.inputEl.addClass("wop-path-input");
+-                return text
+-                    .setPlaceholder("")
+-                    .setValue(this.plugin.settings.magicWikilink.newNoteFolder)
+-                    .onChange(async (value) => {
+-                        this.plugin.settings.magicWikilink.newNoteFolder = value.trim();
+-                        await this.plugin.saveSettings();
+-                    });
+-            });
++        addVaultFolderPickerSetting(containerEl, this.plugin.app, {
++            name: "New note folder",
++            desc: "Fallback folder when source-note location cannot be resolved.",
++            value: this.plugin.settings.magicWikilink.newNoteFolder,
++            onSelect: async (folderPath) => {
++                this.plugin.settings.magicWikilink.newNoteFolder = folderPath;
++                await this.plugin.saveSettings();
++            },
++        });
+     }
+ }
+diff --git a/src/modules/slashCommand/settings.ts b/src/modules/slashCommand/settings.ts
+index dcc0684..a9155f1 100644
+--- a/src/modules/slashCommand/settings.ts
++++ b/src/modules/slashCommand/settings.ts
+@@ -293,7 +293,7 @@ export class SlashModuleSettingsRenderer {
+             .addButton((button) =>
+                 button.setButtonText("+ Add cmd").setCta().onClick(async () => {
+                     const nextNumber = group.commands.length + 1;
+-                    group.commands.push({
++                    group.commands.unshift({
+                         id: `${group.id}-cmd-${Date.now().toString(36)}-${nextNumber}`,
+                         command: `command-${nextNumber}`,
+                         alias: "",
+diff --git a/src/modules/templateCommand/settings.ts b/src/modules/templateCommand/settings.ts
+index 24cea14..8ead2a5 100644
+--- a/src/modules/templateCommand/settings.ts
++++ b/src/modules/templateCommand/settings.ts
+@@ -1,4 +1,5 @@
+-import { App, Notice, Setting, TFolder, normalizePath } from "obsidian";
++import { App, Notice, Setting } from "obsidian";
++import { addVaultFolderPickerSetting } from "../../utils/vaultPickers";
+ 
+ interface TemplateSettingsPluginApi {
+     app: App;
+@@ -8,16 +9,6 @@ interface TemplateSettingsPluginApi {
+     saveSettings: () => Promise<void>;
+ }
+ 
+-function doesTemplateFolderExist(app: App, folderPath: string): boolean {
+-    const normalized = normalizePath(folderPath.trim()).replace(/^\/+|\/+$/g, "");
+-    if (!normalized) {
+-        return false;
+-    }
+-
+-    const file = app.vault.getAbstractFileByPath(normalized);
+-    return file instanceof TFolder;
+-}
+-
+ export interface TemplateCommandSettings {
+     enabled: boolean;
+     trigger: string;
+@@ -34,13 +25,12 @@ export function normalizeTemplateCommandSettings(
+     data: Partial<TemplateCommandSettings> | null | undefined,
+ ): TemplateCommandSettings {
+     const rawFolder = (data?.templateFolder ?? DEFAULT_TEMPLATE_COMMAND_SETTINGS.templateFolder).trim();
+-    const folder = rawFolder.length > 0 ? rawFolder : DEFAULT_TEMPLATE_COMMAND_SETTINGS.templateFolder;
+     return {
+         enabled: data?.enabled ?? DEFAULT_TEMPLATE_COMMAND_SETTINGS.enabled,
+         trigger:
+             (data?.trigger ?? DEFAULT_TEMPLATE_COMMAND_SETTINGS.trigger).slice(0, 1) ||
+             DEFAULT_TEMPLATE_COMMAND_SETTINGS.trigger,
+-        templateFolder: folder,
++        templateFolder: rawFolder,
+     };
+ }
+ 
+@@ -66,7 +56,7 @@ export class TemplateCommandSettingsRenderer {
+             .setName("Trigger symbol")
+             .setDesc("One character used to open template suggestions.")
+             .addText((text) => {
+-                text.inputEl.addClass("wop-path-input");
++                text.inputEl.addClass("wop-responsive-input");
+                 text.setPlaceholder("!")
+                     .setValue(this.plugin.settings.templateCommand.trigger)
+                     .onChange(async (value) => {
+@@ -91,25 +81,14 @@ export class TemplateCommandSettingsRenderer {
+                 return text;
+             });
+ 
+-        new Setting(containerEl)
+-            .setName("Template folder")
+-            .setDesc("Folder path to scan for template files. Example: templates/")
+-            .addText((text) => {
+-                text.inputEl.addClass("wop-path-input");
+-                text.setPlaceholder("templates/")
+-                    .setValue(this.plugin.settings.templateCommand.templateFolder)
+-                    .onChange(async (value) => {
+-                        this.plugin.settings.templateCommand.templateFolder = value.trim();
+-                        await this.plugin.saveSettings();
+-                    });
+-                // Validate on blur with a non-blocking Notice instead of a modal on every keystroke.
+-                text.inputEl.addEventListener("blur", () => {
+-                    const folder = text.getValue().trim();
+-                    if (folder && !doesTemplateFolderExist(this.plugin.app, folder)) {
+-                        new Notice(`Template folder '${folder}' does not exist in your vault yet.`);
+-                    }
+-                });
+-                return text;
+-            });
++        addVaultFolderPickerSetting(containerEl, this.plugin.app, {
++            name: "Template folder",
++            desc: "Select an existing vault folder containing your template files.",
++            value: this.plugin.settings.templateCommand.templateFolder.replace(/\/+$/, ""),
++            onSelect: async (folderPath) => {
++                this.plugin.settings.templateCommand.templateFolder = folderPath ? `${folderPath}/` : "";
++                await this.plugin.saveSettings();
++            },
++        });
+     }
+ }
+diff --git a/src/modules/transcribe/pipeline.ts b/src/modules/transcribe/pipeline.ts
+index 5424fc7..46bf0cb 100644
+--- a/src/modules/transcribe/pipeline.ts
++++ b/src/modules/transcribe/pipeline.ts
+@@ -142,6 +142,17 @@ export function killProcessTree(child: ChildProcess | null | undefined): Promise
+     });
+ }
+ 
++function formatSpawnError(command: string, err: unknown): string {
++    const code = (err as { code?: string } | null)?.code;
++    if (code === "ENOENT") {
++        return `Executable not found: "${command}". Use Browse to select the full .exe path or add it to Windows PATH.`;
++    }
++    if (code === "EACCES" || code === "EPERM") {
++        return `Permission denied executing "${command}". Check file permissions or antivirus settings.`;
++    }
++    return err instanceof Error ? err.message : String(err);
++}
++
+ function runQuickCommand(command: string, args: string[], timeoutMs = 15000): Promise<{ code: number | null; stdout: string; stderr: string }> {
+     return new Promise((resolve, reject) => {
+         const child = spawn(command, args, { windowsHide: true });
+@@ -149,11 +160,16 @@ function runQuickCommand(command: string, args: string[], timeoutMs = 15000): Pr
+         let stderr = "";
+         let settled = false;
+ 
++        const finalizeKill = async (): Promise<void> => {
++            await killProcessTree(child);
++        };
++
+         const timer = setTimeout(() => {
+             if (!settled) {
+                 settled = true;
+-                void killProcessTree(child);
+-                reject(new Error(`Timed out running ${command}`));
++                void finalizeKill().finally(() => {
++                    reject(new Error(`Timed out running "${command}" after ${Math.round(timeoutMs / 1000)}s.`));
++                });
+             }
+         }, timeoutMs);
+ 
+@@ -167,14 +183,19 @@ function runQuickCommand(command: string, args: string[], timeoutMs = 15000): Pr
+             if (!settled) {
+                 settled = true;
+                 clearTimeout(timer);
+-                reject(err);
++                void finalizeKill().finally(() => {
++                    reject(new Error(formatSpawnError(command, err)));
++                });
+             }
+         });
+         child.on("close", (code) => {
+             if (!settled) {
+                 settled = true;
+                 clearTimeout(timer);
+-                resolve({ code, stdout, stderr });
++                // Always ensure child tree is terminated so zero VRAM/handles linger after tests.
++                void finalizeKill().finally(() => {
++                    resolve({ code, stdout, stderr });
++                });
+             }
+         });
+     });
+@@ -247,9 +268,10 @@ export async function testWhisperServer(settings: TranscribeSettings): Promise<E
+ 
+ export async function testFasterWhisper(settings: TranscribeSettings): Promise<ExecutableTestResult> {
+     const checkScript = [
+-        "import faster_whisper, ctranslate2",
++        "import gc, faster_whisper, ctranslate2",
+         "cuda = ctranslate2.get_cuda_device_count()",
+         "print(f'faster-whisper {faster_whisper.__version__}, CUDA GPUs: {cuda}')",
++        "gc.collect()",
+     ].join("; ");
+ 
+     const res = await runQuickCommand(settings.fasterWhisperPythonPath, ["-c", checkScript], 20000);
+@@ -433,7 +455,7 @@ export class TranscribePipelineRunner {
+             child.on("error", (err) => {
+                 this.activeProcesses.delete(child);
+                 void killProcessTree(child);
+-                reject(err);
++                reject(new Error(formatSpawnError(command, err)));
+             });
+ 
+             child.on("close", (code) => {
+diff --git a/src/modules/transcribe/settings.ts b/src/modules/transcribe/settings.ts
+index ebd7345..0e5398e 100644
+--- a/src/modules/transcribe/settings.ts
++++ b/src/modules/transcribe/settings.ts
+@@ -1,4 +1,5 @@
+-import { Notice, Setting } from "obsidian";
++import { App, Notice, Setting } from "obsidian";
++import { addVaultFolderPickerSetting, browseLocalFile } from "../../utils/vaultPickers";
+ import {
+     testFasterWhisper,
+     testLlamaCli,
+@@ -74,12 +75,23 @@ export const DEFAULT_TRANSCRIBE_SETTINGS: TranscribeSettings = {
+ };
+ 
+ interface TranscribeSettingsPluginApi {
++    app: App;
+     settings: {
+         transcribe: TranscribeSettings;
+     };
+     saveSettings: () => Promise<void>;
+ }
+ 
++const EXE_FILTERS = [
++    { name: "Executables", extensions: ["exe", "bat", "cmd", "sh"] },
++    { name: "All files", extensions: ["*"] },
++];
++
++const MODEL_FILTERS = [
++    { name: "GGUF / GGML Models", extensions: ["gguf", "bin"] },
++    { name: "All files", extensions: ["*"] },
++];
++
+ function toInt(value: unknown, fallback: number, min: number, max: number): number {
+     const parsed = Number(value);
+     if (!Number.isFinite(parsed)) {
+@@ -172,10 +184,10 @@ export class TranscribeSettingsRenderer {
+ 
+         void fn()
+             .then((res) => {
+-                new Notice(res.ok ? `OK: ${res.message}` : `Failed: ${res.message}`, 7000);
++                new Notice(res.ok ? `OK: ${res.message}` : `Failed: ${res.message}`, 8000);
+             })
+             .catch((err) => {
+-                new Notice(`Test error: ${err instanceof Error ? err.message : String(err)}`, 7000);
++                new Notice(`Failed: ${err instanceof Error ? err.message : String(err)}`, 8000);
+             })
+             .finally(() => {
+                 buttonEl.disabled = false;
+@@ -183,6 +195,59 @@ export class TranscribeSettingsRenderer {
+             });
+     }
+ 
++    private addFileBrowseSetting(
++        containerEl: HTMLElement,
++        options: {
++            name: string;
++            desc?: string;
++            placeholder: string;
++            value: string;
++            dialogTitle: string;
++            filters: Array<{ name: string; extensions: string[] }>;
++            onChange: (nextVal: string) => Promise<void>;
++            onTest?: () => Promise<{ ok: boolean; message: string }>;
++        },
++    ): void {
++        const setting = new Setting(containerEl).setName(options.name);
++        if (options.desc) {
++            setting.setDesc(options.desc);
++        }
++
++        let textRef: { setValue: (v: string) => unknown } | null = null;
++        setting.addText((text) => {
++            textRef = text;
++            text.inputEl.addClass("wop-path-input");
++            return text
++                .setPlaceholder(options.placeholder)
++                .setValue(options.value)
++                .onChange(async (value) => {
++                    await options.onChange(value.trim());
++                });
++        });
++
++        setting.addButton((btn) =>
++            btn.setButtonText("Browse").onClick(async () => {
++                const picked = await browseLocalFile({
++                    title: options.dialogTitle,
++                    filters: options.filters,
++                });
++                if (picked) {
++                    textRef?.setValue(picked);
++                    await options.onChange(picked);
++                }
++            }),
++        );
++
++        if (options.onTest) {
++            const testFn = options.onTest;
++            setting.addButton((btn) =>
++                btn.setButtonText("Test").onClick(() => {
++                    this.runTestWithButton(btn.buttonEl, testFn);
++                }),
++            );
++        }
++    }
++
+     render(containerEl: HTMLElement, rerender: () => void): void {
+         const cfg = this.plugin.settings.transcribe;
+ 
+@@ -196,38 +261,29 @@ export class TranscribeSettingsRenderer {
+                 }),
+             );
+ 
+-        new Setting(containerEl)
+-            .setName("Default folder")
+-            .setDesc("Vault folder where synthesis notes are created. Leave empty for vault root.")
+-            .addText((text) => {
+-                text.inputEl.addClass("wop-path-input");
+-                return text
+-                    .setPlaceholder("Leave empty for vault root")
+-                    .setValue(cfg.targetFolder)
+-                    .onChange(async (value) => {
+-                        cfg.targetFolder = value.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+-                        await this.plugin.saveSettings();
+-                    });
+-            });
+-
+-        new Setting(containerEl)
+-            .setName("yt-dlp executable path")
+-            .setDesc("Full path or command name for yt-dlp (e.g. C:\\tools\\yt-dlp.exe). Test also verifies ffmpeg.")
+-            .addText((text) => {
+-                text.inputEl.addClass("wop-path-input");
+-                return text
+-                    .setPlaceholder("yt-dlp")
+-                    .setValue(cfg.ytDlpPath)
+-                    .onChange(async (value) => {
+-                        cfg.ytDlpPath = value.trim() || "yt-dlp";
+-                        await this.plugin.saveSettings();
+-                    });
+-            })
+-            .addButton((btn) =>
+-                btn.setButtonText("Test").onClick(() => {
+-                    this.runTestWithButton(btn.buttonEl, () => testYtDlp(cfg));
+-                }),
+-            );
++        addVaultFolderPickerSetting(containerEl, this.plugin.app, {
++            name: "Default folder",
++            desc: "Vault folder where synthesis notes are created.",
++            value: cfg.targetFolder,
++            onSelect: async (folderPath) => {
++                cfg.targetFolder = folderPath;
++                await this.plugin.saveSettings();
++            },
++        });
++
++        this.addFileBrowseSetting(containerEl, {
++            name: "yt-dlp executable path",
++            desc: "Select yt-dlp.exe (or leave 'yt-dlp' if on PATH). Test also verifies ffmpeg.",
++            placeholder: "yt-dlp",
++            value: cfg.ytDlpPath,
++            dialogTitle: "Select yt-dlp executable",
++            filters: EXE_FILTERS,
++            onChange: async (value) => {
++                cfg.ytDlpPath = value || "yt-dlp";
++                await this.plugin.saveSettings();
++            },
++            onTest: () => testYtDlp(cfg),
++        });
+ 
+         new Setting(containerEl).setName("Speech-to-text engine").setHeading();
+ 
+@@ -248,38 +304,32 @@ export class TranscribeSettingsRenderer {
+             );
+ 
+         if (cfg.sttEngine === "whisper-cli") {
+-            new Setting(containerEl)
+-                .setName("whisper-cli executable path")
+-                .setDesc("Test verifies both whisper-cli executable and the configured GGML/GGUF model file.")
+-                .addText((text) => {
+-                    text.inputEl.addClass("wop-path-input");
+-                    return text
+-                        .setPlaceholder("C:\\path\\to\\whisper-cli.exe")
+-                        .setValue(cfg.whisperCliPath)
+-                        .onChange(async (value) => {
+-                            cfg.whisperCliPath = value.trim();
+-                            await this.plugin.saveSettings();
+-                        });
+-                })
+-                .addButton((btn) =>
+-                    btn.setButtonText("Test").onClick(() => {
+-                        this.runTestWithButton(btn.buttonEl, () => testWhisperCli(cfg));
+-                    }),
+-                );
++            this.addFileBrowseSetting(containerEl, {
++                name: "whisper-cli executable path",
++                desc: "Test verifies both whisper-cli executable and the configured GGML/GGUF model file.",
++                placeholder: "C:\\path\\to\\whisper-cli.exe",
++                value: cfg.whisperCliPath,
++                dialogTitle: "Select whisper-cli executable",
++                filters: EXE_FILTERS,
++                onChange: async (value) => {
++                    cfg.whisperCliPath = value;
++                    await this.plugin.saveSettings();
++                },
++                onTest: () => testWhisperCli(cfg),
++            });
+ 
+-            new Setting(containerEl)
+-                .setName("whisper GGML/GGUF model path")
+-                .setDesc("Path to ggml-large-v3-turbo.bin or compatible model file.")
+-                .addText((text) => {
+-                    text.inputEl.addClass("wop-path-input");
+-                    return text
+-                        .setPlaceholder("C:\\models\\ggml-large-v3-turbo.bin")
+-                        .setValue(cfg.whisperModelPath)
+-                        .onChange(async (value) => {
+-                            cfg.whisperModelPath = value.trim();
+-                            await this.plugin.saveSettings();
+-                        });
+-                });
++            this.addFileBrowseSetting(containerEl, {
++                name: "whisper GGML/GGUF model path",
++                desc: "Path to ggml-large-v3-turbo.bin or compatible model file.",
++                placeholder: "C:\\models\\ggml-large-v3-turbo.bin",
++                value: cfg.whisperModelPath,
++                dialogTitle: "Select whisper GGML/GGUF model",
++                filters: MODEL_FILTERS,
++                onChange: async (value) => {
++                    cfg.whisperModelPath = value;
++                    await this.plugin.saveSettings();
++                },
++            });
+         } else if (cfg.sttEngine === "whisper-server") {
+             new Setting(containerEl)
+                 .setName("whisper-server inference URL")
+@@ -299,24 +349,19 @@ export class TranscribeSettingsRenderer {
+                     }),
+                 );
+         } else {
+-            new Setting(containerEl)
+-                .setName("Python executable path")
+-                .setDesc("Python environment where faster-whisper is installed. Test verifies package and CUDA devices.")
+-                .addText((text) => {
+-                    text.inputEl.addClass("wop-path-input");
+-                    return text
+-                        .setPlaceholder("python")
+-                        .setValue(cfg.fasterWhisperPythonPath)
+-                        .onChange(async (value) => {
+-                            cfg.fasterWhisperPythonPath = value.trim() || "python";
+-                            await this.plugin.saveSettings();
+-                        });
+-                })
+-                .addButton((btn) =>
+-                    btn.setButtonText("Test").onClick(() => {
+-                        this.runTestWithButton(btn.buttonEl, () => testFasterWhisper(cfg));
+-                    }),
+-                );
++            this.addFileBrowseSetting(containerEl, {
++                name: "Python executable path",
++                desc: "Python environment where faster-whisper is installed. Test verifies package and CUDA devices.",
++                placeholder: "python",
++                value: cfg.fasterWhisperPythonPath,
++                dialogTitle: "Select Python executable",
++                filters: EXE_FILTERS,
++                onChange: async (value) => {
++                    cfg.fasterWhisperPythonPath = value || "python";
++                    await this.plugin.saveSettings();
++                },
++                onTest: () => testFasterWhisper(cfg),
++            });
+ 
+             new Setting(containerEl)
+                 .setName("faster-whisper model")
+@@ -376,24 +421,19 @@ export class TranscribeSettingsRenderer {
+             );
+ 
+         if (cfg.llmMode === "llama-server") {
+-            new Setting(containerEl)
+-                .setName("llama-server executable path")
+-                .setDesc("Path to llama-server.exe. Used when auto-managing the server lifecycle and for testing.")
+-                .addText((text) => {
+-                    text.inputEl.addClass("wop-path-input");
+-                    return text
+-                        .setPlaceholder("C:\\path\\to\\llama-server.exe")
+-                        .setValue(cfg.llamaServerPath)
+-                        .onChange(async (value) => {
+-                            cfg.llamaServerPath = value.trim();
+-                            await this.plugin.saveSettings();
+-                        });
+-                })
+-                .addButton((btn) =>
+-                    btn.setButtonText("Test").onClick(() => {
+-                        this.runTestWithButton(btn.buttonEl, () => testLlamaServer(cfg));
+-                    }),
+-                );
++            this.addFileBrowseSetting(containerEl, {
++                name: "llama-server executable path",
++                desc: "Path to llama-server.exe. Used when auto-managing the server lifecycle and for testing.",
++                placeholder: "C:\\path\\to\\llama-server.exe",
++                value: cfg.llamaServerPath,
++                dialogTitle: "Select llama-server executable",
++                filters: EXE_FILTERS,
++                onChange: async (value) => {
++                    cfg.llamaServerPath = value;
++                    await this.plugin.saveSettings();
++                },
++                onTest: () => testLlamaServer(cfg),
++            });
+ 
+             new Setting(containerEl)
+                 .setName("Auto-start & stop llama-server per job")
+@@ -419,38 +459,32 @@ export class TranscribeSettingsRenderer {
+                         });
+                 });
+         } else {
+-            new Setting(containerEl)
+-                .setName("llama-cli executable path")
+-                .addText((text) => {
+-                    text.inputEl.addClass("wop-path-input");
+-                    return text
+-                        .setPlaceholder("C:\\path\\to\\llama-cli.exe")
+-                        .setValue(cfg.llamaCliPath)
+-                        .onChange(async (value) => {
+-                            cfg.llamaCliPath = value.trim();
+-                            await this.plugin.saveSettings();
+-                        });
+-                })
+-                .addButton((btn) =>
+-                    btn.setButtonText("Test").onClick(() => {
+-                        this.runTestWithButton(btn.buttonEl, () => testLlamaCli(cfg));
+-                    }),
+-                );
++            this.addFileBrowseSetting(containerEl, {
++                name: "llama-cli executable path",
++                placeholder: "C:\\path\\to\\llama-cli.exe",
++                value: cfg.llamaCliPath,
++                dialogTitle: "Select llama-cli executable",
++                filters: EXE_FILTERS,
++                onChange: async (value) => {
++                    cfg.llamaCliPath = value;
++                    await this.plugin.saveSettings();
++                },
++                onTest: () => testLlamaCli(cfg),
++            });
+         }
+ 
+-        new Setting(containerEl)
+-            .setName("Main GGUF model path")
+-            .setDesc("Path to the GGUF model used by llama-server / llama-cli.")
+-            .addText((text) => {
+-                text.inputEl.addClass("wop-path-input");
+-                return text
+-                    .setPlaceholder("C:\\models\\model-q4_k_m.gguf")
+-                    .setValue(cfg.llamaModelPath)
+-                    .onChange(async (value) => {
+-                        cfg.llamaModelPath = value.trim();
+-                        await this.plugin.saveSettings();
+-                    });
+-            });
++        this.addFileBrowseSetting(containerEl, {
++            name: "Main GGUF model path",
++            desc: "Path to the GGUF model used by llama-server / llama-cli.",
++            placeholder: "C:\\models\\model-q4_k_m.gguf",
++            value: cfg.llamaModelPath,
++            dialogTitle: "Select main GGUF model",
++            filters: MODEL_FILTERS,
++            onChange: async (value) => {
++                cfg.llamaModelPath = value;
++                await this.plugin.saveSettings();
++            },
++        });
+ 
+         if (cfg.llmMode === "llama-server") {
+             new Setting(containerEl)
+@@ -470,19 +504,18 @@ export class TranscribeSettingsRenderer {
+                 );
+ 
+             if (cfg.llamaMtpMode === "separate") {
+-                new Setting(containerEl)
+-                    .setName("Separate MTP / draft GGUF path")
+-                    .setDesc("Path to the external MTP or draft GGUF passed via -md.")
+-                    .addText((text) => {
+-                        text.inputEl.addClass("wop-path-input");
+-                        return text
+-                            .setPlaceholder("C:\\models\\model-mtp-draft.gguf")
+-                            .setValue(cfg.llamaMtpModelPath)
+-                            .onChange(async (value) => {
+-                                cfg.llamaMtpModelPath = value.trim();
+-                                await this.plugin.saveSettings();
+-                            });
+-                    });
++                this.addFileBrowseSetting(containerEl, {
++                    name: "Separate MTP / draft GGUF path",
++                    desc: "Path to the external MTP or draft GGUF passed via -md.",
++                    placeholder: "C:\\models\\model-mtp-draft.gguf",
++                    value: cfg.llamaMtpModelPath,
++                    dialogTitle: "Select separate MTP / draft GGUF model",
++                    filters: MODEL_FILTERS,
++                    onChange: async (value) => {
++                        cfg.llamaMtpModelPath = value;
++                        await this.plugin.saveSettings();
++                    },
++                });
+             }
+ 
+             if (cfg.llamaMtpMode !== "off") {
+diff --git a/src/modules/variableParser/settings.ts b/src/modules/variableParser/settings.ts
+index c290cdd..b158700 100644
+--- a/src/modules/variableParser/settings.ts
++++ b/src/modules/variableParser/settings.ts
+@@ -115,7 +115,7 @@ export class VariableParserSettingsRenderer {
+             .addButton((button) =>
+                 button.setButtonText("+ Add rule").setCta().onClick(async () => {
+                     const nextNumber = this.plugin.settings.variableParser.rules.length + 1;
+-                    this.plugin.settings.variableParser.rules.push({
++                    this.plugin.settings.variableParser.rules.unshift({
+                         id: `rule-${Date.now().toString(36)}-${nextNumber}`,
+                         pattern: "",
+                         replacement: "",
+diff --git a/src/utils/vaultPickers.ts b/src/utils/vaultPickers.ts
+new file mode 100644
+index 0000000..177cb54
+--- /dev/null
++++ b/src/utils/vaultPickers.ts
+@@ -0,0 +1,181 @@
++import { App, FuzzySuggestModal, Notice, Setting, TFile, TFolder, normalizePath } from "obsidian";
++import { getElectronRemote } from "../modules/assistantDot/assistantDot";
++
++interface ElectronDialogLike {
++    showOpenDialog: (options: {
++        title?: string;
++        properties?: string[];
++        filters?: Array<{ name: string; extensions: string[] }>;
++    }) => Promise<{ canceled: boolean; filePaths: string[] }>;
++}
++
++/**
++ * Native Obsidian FuzzySuggestModal for selecting an existing vault folder (or vault root).
++ */
++export class VaultFolderSuggestModal extends FuzzySuggestModal<string> {
++    private readonly folderPaths: string[];
++    private readonly onChoose: (folderPath: string) => void;
++
++    constructor(app: App, onChoose: (folderPath: string) => void) {
++        super(app);
++        this.onChoose = onChoose;
++        this.setPlaceholder("Select a vault folder...");
++
++        const folders = app.vault
++            .getAllLoadedFiles()
++            .filter((f): f is TFolder => f instanceof TFolder)
++            .map((f) => (f.isRoot() || f.path === "/" ? "" : normalizePath(f.path)))
++            .sort((a, b) => a.localeCompare(b));
++
++        this.folderPaths = Array.from(new Set(["", ...folders]));
++    }
++
++    getItems(): string[] {
++        return this.folderPaths;
++    }
++
++    getItemText(item: string): string {
++        return item === "" ? "(Vault root)" : item;
++    }
++
++    onChooseItem(item: string): void {
++        this.onChoose(item);
++    }
++}
++
++/**
++ * Native Obsidian FuzzySuggestModal for selecting an existing Markdown note in the vault.
++ */
++export class VaultNoteSuggestModal extends FuzzySuggestModal<TFile> {
++    private readonly notes: TFile[];
++    private readonly onChoose: (file: TFile) => void;
++
++    constructor(app: App, onChoose: (file: TFile) => void) {
++        super(app);
++        this.onChoose = onChoose;
++        this.setPlaceholder("Select a vault note...");
++        this.notes = app.vault.getMarkdownFiles().sort((a, b) => a.path.localeCompare(b.path));
++    }
++
++    getItems(): TFile[] {
++        return this.notes;
++    }
++
++    getItemText(item: TFile): string {
++        return item.path;
++    }
++
++    onChooseItem(item: TFile): void {
++        this.onChoose(item);
++    }
++}
++
++/**
++ * Renders a read-only selected folder badge + Select / Clear buttons using VaultFolderSuggestModal.
++ */
++export function addVaultFolderPickerSetting(
++    containerEl: HTMLElement,
++    app: App,
++    options: {
++        name: string;
++        desc: string;
++        value: string;
++        onSelect: (folderPath: string) => Promise<void>;
++    },
++): Setting {
++    const setting = new Setting(containerEl).setName(options.name).setDesc(options.desc);
++
++    const badge = setting.controlEl.createSpan({
++        cls: "wop-picker-value",
++        text: options.value || "(Vault root)",
++    });
++
++    setting.addButton((btn) =>
++        btn.setButtonText("Select folder").onClick(() => {
++            new VaultFolderSuggestModal(app, (chosen) => {
++                badge.setText(chosen || "(Vault root)");
++                void options.onSelect(chosen);
++            }).open();
++        }),
++    );
++
++    setting.addExtraButton((btn) =>
++        btn
++            .setIcon("x")
++            .setTooltip("Reset to vault root")
++            .onClick(() => {
++                badge.setText("(Vault root)");
++                void options.onSelect("");
++            }),
++    );
++
++    return setting;
++}
++
++/**
++ * Renders a read-only selected note badge + Select / Clear buttons using VaultNoteSuggestModal.
++ */
++export function addVaultNotePickerSetting(
++    containerEl: HTMLElement,
++    app: App,
++    options: {
++        name: string;
++        desc: string;
++        value: string;
++        onSelect: (notePath: string) => Promise<void>;
++    },
++): Setting {
++    const setting = new Setting(containerEl).setName(options.name).setDesc(options.desc);
++
++    const badge = setting.controlEl.createSpan({
++        cls: "wop-picker-value",
++        text: options.value || "(None)",
++    });
++
++    setting.addButton((btn) =>
++        btn.setButtonText("Select note").onClick(() => {
++            new VaultNoteSuggestModal(app, (file) => {
++                badge.setText(file.path);
++                void options.onSelect(file.path);
++            }).open();
++        }),
++    );
++
++    setting.addExtraButton((btn) =>
++        btn
++            .setIcon("x")
++            .setTooltip("Clear selection")
++            .onClick(() => {
++                badge.setText("(None)");
++                void options.onSelect("");
++            }),
++    );
++
++    return setting;
++}
++
++/**
++ * Opens the native OS file picker via Electron dialog so users can pick executables/models without typing paths.
++ */
++export async function browseLocalFile(options: {
++    title: string;
++    filters?: Array<{ name: string; extensions: string[] }>;
++}): Promise<string | null> {
++    const remote = getElectronRemote(window) as ({ dialog?: ElectronDialogLike } | null);
++    const dialog = remote?.dialog;
++    if (!dialog?.showOpenDialog) {
++        new Notice("Native file browser is unavailable in this environment.");
++        return null;
++    }
++
++    const result = await dialog.showOpenDialog({
++        title: options.title,
++        properties: ["openFile"],
++        filters: options.filters,
++    });
++
++    if (result.canceled || !result.filePaths?.[0]) {
++        return null;
++    }
++    return result.filePaths[0];
++}
+diff --git a/styles.css b/styles.css
+index 54af235..a91485c 100644
+--- a/styles.css
++++ b/styles.css
+@@ -642,3 +642,51 @@
+     margin-left: 6px;
+     margin-right: 2px;
+ }
++
++
++/* ===== Clear File Tree Hierarchy: Parent Folder vs Child Folder vs Note ===== */
++.wop-filetree-folder-root {
++    font-weight: 700;
++    border-left: 3px solid var(--wop-filetree-accent);
++    margin-top: 4px;
++    margin-bottom: 2px;
++    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
++}
++
++.wop-filetree-folder-child {
++    font-weight: 600;
++    border-left: 3px solid var(--wop-filetree-accent);
++    margin-top: 1px;
++    margin-bottom: 1px;
++    border-radius: 6px;
++}
++
++.wop-filetree-note {
++    font-weight: 400;
++    border-left: 2px solid var(--wop-filetree-accent);
++    border-radius: 4px;
++    margin-top: 1px;
++    margin-bottom: 1px;
++}
++
++.wop-filetree-folder .nav-folder-collapse-indicator {
++    color: var(--wop-filetree-text) !important;
++    opacity: 0.9;
++}
++
++/* ===== Vault Picker Selected Value Badge ===== */
++.wop-picker-value {
++    display: inline-flex;
++    align-items: center;
++    max-width: 240px;
++    padding: 4px 10px;
++    border-radius: 6px;
++    background: var(--background-primary-alt);
++    border: 1px solid var(--background-modifier-border);
++    color: var(--text-normal);
++    font-family: var(--font-monospace);
++    font-size: var(--font-ui-smaller);
++    white-space: nowrap;
++    overflow: hidden;
++    text-overflow: ellipsis;
++}

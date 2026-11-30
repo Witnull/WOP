@@ -200,7 +200,7 @@ export class TranscribeSettingsRenderer {
             .setName("Default folder")
             .setDesc("Vault folder where synthesis notes are created. Leave empty for vault root.")
             .addText((text) => {
-                text.inputEl.addClass("wop-responsive-input");
+                text.inputEl.addClass("wop-path-input");
                 return text
                     .setPlaceholder("Leave empty for vault root")
                     .setValue(cfg.targetFolder)
@@ -214,7 +214,7 @@ export class TranscribeSettingsRenderer {
             .setName("yt-dlp executable path")
             .setDesc("Full path or command name for yt-dlp (e.g. C:\\tools\\yt-dlp.exe). Test also verifies ffmpeg.")
             .addText((text) => {
-                text.inputEl.addClass("wop-responsive-input");
+                text.inputEl.addClass("wop-path-input");
                 return text
                     .setPlaceholder("yt-dlp")
                     .setValue(cfg.ytDlpPath)
@@ -252,7 +252,7 @@ export class TranscribeSettingsRenderer {
                 .setName("whisper-cli executable path")
                 .setDesc("Test verifies both whisper-cli executable and the configured GGML/GGUF model file.")
                 .addText((text) => {
-                    text.inputEl.addClass("wop-responsive-input");
+                    text.inputEl.addClass("wop-path-input");
                     return text
                         .setPlaceholder("C:\\path\\to\\whisper-cli.exe")
                         .setValue(cfg.whisperCliPath)
@@ -271,7 +271,7 @@ export class TranscribeSettingsRenderer {
                 .setName("whisper GGML/GGUF model path")
                 .setDesc("Path to ggml-large-v3-turbo.bin or compatible model file.")
                 .addText((text) => {
-                    text.inputEl.addClass("wop-responsive-input");
+                    text.inputEl.addClass("wop-path-input");
                     return text
                         .setPlaceholder("C:\\models\\ggml-large-v3-turbo.bin")
                         .setValue(cfg.whisperModelPath)
@@ -284,7 +284,7 @@ export class TranscribeSettingsRenderer {
             new Setting(containerEl)
                 .setName("whisper-server inference URL")
                 .addText((text) => {
-                    text.inputEl.addClass("wop-responsive-input");
+                    text.inputEl.addClass("wop-path-input");
                     return text
                         .setPlaceholder("http://127.0.0.1:8081/inference")
                         .setValue(cfg.whisperServerUrl)
@@ -303,7 +303,7 @@ export class TranscribeSettingsRenderer {
                 .setName("Python executable path")
                 .setDesc("Python environment where faster-whisper is installed. Test verifies package and CUDA devices.")
                 .addText((text) => {
-                    text.inputEl.addClass("wop-responsive-input");
+                    text.inputEl.addClass("wop-path-input");
                     return text
                         .setPlaceholder("python")
                         .setValue(cfg.fasterWhisperPythonPath)
@@ -380,7 +380,7 @@ export class TranscribeSettingsRenderer {
                 .setName("llama-server executable path")
                 .setDesc("Path to llama-server.exe. Used when auto-managing the server lifecycle and for testing.")
                 .addText((text) => {
-                    text.inputEl.addClass("wop-responsive-input");
+                    text.inputEl.addClass("wop-path-input");
                     return text
                         .setPlaceholder("C:\\path\\to\\llama-server.exe")
                         .setValue(cfg.llamaServerPath)
@@ -409,7 +409,7 @@ export class TranscribeSettingsRenderer {
                 .setName("llama-server base URL")
                 .setDesc("Host and port for llama-server (used directly if already running, or bound when auto-started).")
                 .addText((text) => {
-                    text.inputEl.addClass("wop-responsive-input");
+                    text.inputEl.addClass("wop-path-input");
                     return text
                         .setPlaceholder("http://127.0.0.1:8080")
                         .setValue(cfg.llamaServerUrl)
@@ -422,7 +422,7 @@ export class TranscribeSettingsRenderer {
             new Setting(containerEl)
                 .setName("llama-cli executable path")
                 .addText((text) => {
-                    text.inputEl.addClass("wop-responsive-input");
+                    text.inputEl.addClass("wop-path-input");
                     return text
                         .setPlaceholder("C:\\path\\to\\llama-cli.exe")
                         .setValue(cfg.llamaCliPath)
@@ -442,7 +442,7 @@ export class TranscribeSettingsRenderer {
             .setName("Main GGUF model path")
             .setDesc("Path to the GGUF model used by llama-server / llama-cli.")
             .addText((text) => {
-                text.inputEl.addClass("wop-responsive-input");
+                text.inputEl.addClass("wop-path-input");
                 return text
                     .setPlaceholder("C:\\models\\model-q4_k_m.gguf")
                     .setValue(cfg.llamaModelPath)
@@ -474,7 +474,7 @@ export class TranscribeSettingsRenderer {
                     .setName("Separate MTP / draft GGUF path")
                     .setDesc("Path to the external MTP or draft GGUF passed via -md.")
                     .addText((text) => {
-                        text.inputEl.addClass("wop-responsive-input");
+                        text.inputEl.addClass("wop-path-input");
                         return text
                             .setPlaceholder("C:\\models\\model-mtp-draft.gguf")
                             .setValue(cfg.llamaMtpModelPath)
@@ -584,7 +584,7 @@ export class TranscribeSettingsRenderer {
             .setDesc("Structured prompt sent to llama.cpp to return a JSON array of line IDs.")
             .addTextArea((area) => {
                 area.inputEl.rows = 4;
-                area.inputEl.addClass("wop-responsive-input");
+                area.inputEl.addClass("wop-prompt-textarea");
                 return area.setValue(cfg.highlightPrompt).onChange(async (value) => {
                     cfg.highlightPrompt = value.trim() || DEFAULT_HIGHLIGHT_PROMPT;
                     await this.plugin.saveSettings();

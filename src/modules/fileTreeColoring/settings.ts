@@ -1,4 +1,5 @@
 import { App, Notice, Setting, TFolder, normalizePath } from "obsidian";
+import { applyColorOpacity, generateRandomFolderColor } from "./fileTreeColoring";
 import type { FileTreeColoringModule } from "./fileTreeColoring";
 
 interface FileTreeColoringSettingsPluginApi {
@@ -23,6 +24,8 @@ export interface FileTreeColorSettings {
     textColor: string;
     backgroundOpacity: number;
     folderSeeds: Record<string, string>;
+    folderColors: Record<string, string>;
+    folderTextColors: Record<string, string>;
 }
 
 const DEFAULT_FOLDER_SETTINGS: FileTreeGradientSettings = {
@@ -44,6 +47,8 @@ export const DEFAULT_FILE_TREE_COLOR_SETTINGS: FileTreeColorSettings = {
     textColor: "#f8fafc",
     backgroundOpacity: 0.72,
     folderSeeds: {},
+    folderColors: {},
+    folderTextColors: {},
 };
 
 function clamp(value: number, min: number, max: number): number {
@@ -57,11 +62,9 @@ function normalizeColor(value: unknown, fallback: string): string {
 
 function normalizeOpacity(value: unknown, fallback: number): number {
     const parsed = Number(value);
-
     if (!Number.isFinite(parsed)) {
         return fallback;
     }
-
     return clamp(parsed, 0.05, 1);
 }
 
@@ -76,7 +79,7 @@ function normalizeGradientSettings(
     };
 }
 
-function normalizeSeedMap(value: unknown): Record<string, string> {
+function normalizeStringMap(value: unknown): Record<string, string> {
     if (!value || typeof value !== "object") {
         return {};
     }
@@ -112,21 +115,10 @@ export function normalizeFileTreeColorSettings(
             data?.backgroundOpacity,
             DEFAULT_FILE_TREE_COLOR_SETTINGS.backgroundOpacity,
         ),
-        folderSeeds: normalizeSeedMap(data?.folderSeeds),
+        folderSeeds: normalizeStringMap(data?.folderSeeds),
+        folderColors: normalizeStringMap(data?.folderColors),
+        folderTextColors: normalizeStringMap(data?.folderTextColors),
     };
-}
-
-function readFileAsText(file: File): Promise<string> {
-    return new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result ?? ""));
-        reader.onerror = () => reject(reader.error ?? new Error("Unable to read file."));
-        reader.readAsText(file);
-    });
-}
-
-function createSeedValue(): string {
-    return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
 export class FileTreeColorSettingsRenderer {
@@ -134,20 +126,20 @@ export class FileTreeColorSettingsRenderer {
 
     render(containerEl: HTMLElement): void {
         containerEl.empty();
+        this.plugin.fileTreeColoring.initializeMissingTopLevelColors();
 
         const panel = containerEl.createDiv({ cls: "wop-filetree-panel" });
 
-        this.renderGeneralSettings(panel);
-        this.renderFolderPreview(panel);
-        this.renderImportExport(panel, () => this.render(containerEl));
+        this.renderGeneralSettings(panel, () => this.render(containerEl));
+        this.renderFolderColors(panel, () => this.render(containerEl));
     }
 
-    private renderGeneralSettings(panel: HTMLElement): void {
+    private renderGeneralSettings(panel: HTMLElement, rerender: () => void): void {
         new Setting(panel).setName("File tree coloring").setHeading();
 
         new Setting(panel)
             .setName("Enable coloring")
-            .setDesc("Apply deterministic colors to folders and notes in the file explorer.")
+            .setDesc("Apply fixed per-folder colors to folders and notes in the file explorer.")
             .addToggle((toggle) => {
                 toggle.setValue(this.plugin.settings.fileTreeColoring.enabled).onChange(async (value) => {
                     this.plugin.settings.fileTreeColoring.enabled = value;
@@ -156,12 +148,13 @@ export class FileTreeColorSettingsRenderer {
             });
 
         new Setting(panel)
-            .setName("Text color")
-            .setDesc("Global text color applied to all file tree entries.")
+            .setName("Default text color")
+            .setDesc("Fallback text color for folders that do not have a custom per-folder text color.")
             .addColorPicker((picker) => {
                 picker.setValue(this.plugin.settings.fileTreeColoring.textColor).onChange(async (value) => {
                     this.plugin.settings.fileTreeColoring.textColor = value;
                     await this.saveAndRefresh();
+                    rerender();
                 });
             });
 
@@ -176,134 +169,117 @@ export class FileTreeColorSettingsRenderer {
                     .onChange(async (value) => {
                         this.plugin.settings.fileTreeColoring.backgroundOpacity = Number(value.toFixed(2));
                         await this.saveAndRefresh();
+                        this.updateLivePreviews(panel);
                     });
             });
     }
 
-    private renderFolderPreview(panel: HTMLElement): void {
+    private renderFolderColors(panel: HTMLElement, rerender: () => void): void {
         new Setting(panel)
             .setName("Top-level folders")
-            .setDesc("Repick generates a new deterministic color seed for the selected root folder.")
+            .setDesc("Colors are randomized once on initial setup and stay fixed. Pick custom background and text colors per folder.")
             .setHeading();
 
         const folders = this.plugin.app.vault
             .getRoot()
-            .children.filter((child): child is TFolder => child instanceof TFolder);
+            .children.filter((child): child is TFolder => child instanceof TFolder)
+            .sort((a, b) => a.name.localeCompare(b.name));
 
         if (folders.length === 0) {
             panel.createEl("p", { text: "No top-level folders found." });
             return;
         }
 
+        const cfg = this.plugin.settings.fileTreeColoring;
+
         folders.forEach((folder) => {
-            const color = this.plugin.fileTreeColoring.getMainFolderColor(folder.path);
+            const key = normalizePath(folder.path);
+            const bgColor = this.plugin.fileTreeColoring.getMainFolderColor(key);
+            const customText = cfg.folderTextColors[key];
+            const effectiveText = customText || cfg.textColor;
 
-            const setting = new Setting(panel).setName(folder.name).setDesc(folder.path);
+            const setting = new Setting(panel).setName(folder.name);
 
-            const swatch = setting.controlEl.createDiv({ cls: "wop-filetree-swatch" });
-            swatch.style.background = color;
-
-            const hexLabel = setting.controlEl.createSpan({
-                cls: "wop-filetree-hex",
-                text: color,
+            // Live preview chip right inside Settings so user sees exact contrast immediately.
+            const previewEl = setting.descEl.createSpan({
+                cls: "wop-filetree-live-preview",
+                text: `${folder.name} / note.md`,
             });
+            previewEl.dataset.folderBg = bgColor;
+            previewEl.style.background = applyColorOpacity(bgColor, cfg.backgroundOpacity);
+            previewEl.style.color = effectiveText;
 
-            setting.addButton((button) => {
-                button
-                    .setButtonText("Repick")
-                    .setCta()
-                    .onClick(async () => {
-                        this.repickFolderColor(folder.path);
-                        await this.saveAndRefresh();
+            const bgLabel = setting.controlEl.createSpan({ cls: "wop-picker-label", text: "BG" });
+            bgLabel.title = "Folder background color";
 
-                        const nextColor = this.plugin.fileTreeColoring.getMainFolderColor(folder.path);
-                        swatch.style.background = nextColor;
-                        hexLabel.setText(nextColor);
-                        new Notice(`Updated color seed for ${folder.name}.`);
-                    });
-            });
-        });
-    }
-
-    private renderImportExport(panel: HTMLElement, rerender: () => void): void {
-        new Setting(panel).setName("Backup and restore").setHeading();
-
-        const setting = new Setting(panel)
-            .setName("Import / export")
-            .setDesc("Export settings to JSON or import a previously saved configuration.");
-
-        setting.addButton((button) => {
-            button.setButtonText("Export").onClick(() => {
-                this.exportSettingsJson();
-            });
-        });
-
-        setting.addButton((button) => {
-            button
-                .setButtonText("Import")
-                .setWarning()
-                .onClick(async () => {
-                    await this.importSettingsJson(rerender);
+            let bgPickerRef: { setValue: (hex: string) => unknown } | null = null;
+            setting.addColorPicker((picker) => {
+                bgPickerRef = picker;
+                picker.setValue(bgColor).onChange(async (value) => {
+                    cfg.folderColors[key] = value;
+                    previewEl.dataset.folderBg = value;
+                    previewEl.style.background = applyColorOpacity(value, cfg.backgroundOpacity);
+                    await this.saveAndRefresh();
                 });
+            });
+
+            const textLabel = setting.controlEl.createSpan({ cls: "wop-picker-label", text: "Text" });
+            textLabel.title = "Per-folder text color";
+
+            let textPickerRef: { setValue: (hex: string) => unknown } | null = null;
+            setting.addColorPicker((picker) => {
+                textPickerRef = picker;
+                picker.setValue(effectiveText).onChange(async (value) => {
+                    cfg.folderTextColors[key] = value;
+                    previewEl.style.color = value;
+                    await this.saveAndRefresh();
+                });
+            });
+
+            setting.addExtraButton((btn) =>
+                btn
+                    .setIcon("dices")
+                    .setTooltip("Suggest a random background color")
+                    .onClick(async () => {
+                        const nextColor = generateRandomFolderColor();
+                        cfg.folderColors[key] = nextColor;
+                        bgPickerRef?.setValue(nextColor);
+                        previewEl.dataset.folderBg = nextColor;
+                        previewEl.style.background = applyColorOpacity(nextColor, cfg.backgroundOpacity);
+                        await this.saveAndRefresh();
+                    }),
+            );
+
+            setting.addExtraButton((btn) =>
+                btn
+                    .setIcon("rotate-ccw")
+                    .setTooltip("Reset per-folder text color to default")
+                    .onClick(async () => {
+                        delete cfg.folderTextColors[key];
+                        textPickerRef?.setValue(cfg.textColor);
+                        previewEl.style.color = cfg.textColor;
+                        await this.saveAndRefresh();
+                        new Notice(`Reset text color for ${folder.name} to default.`);
+                    }),
+            );
         });
+
+        // Keep rerender referenced cleanly for future bulk actions.
+        void rerender;
     }
 
-    private repickFolderColor(folderPath: string): void {
-        const normalized = normalizePath(folderPath.trim());
-        if (!normalized || normalized === "/") {
-            return;
-        }
-
-        this.plugin.settings.fileTreeColoring.folderSeeds[normalized] = createSeedValue();
+    private updateLivePreviews(panel: HTMLElement): void {
+        const opacity = this.plugin.settings.fileTreeColoring.backgroundOpacity;
+        panel.querySelectorAll<HTMLElement>(".wop-filetree-live-preview").forEach((el) => {
+            const bg = el.dataset.folderBg;
+            if (bg) {
+                el.style.background = applyColorOpacity(bg, opacity);
+            }
+        });
     }
 
     private async saveAndRefresh(): Promise<void> {
         await this.plugin.saveSettings();
         this.plugin.fileTreeColoring.refresh();
-    }
-
-    private exportSettingsJson(): void {
-        const data = JSON.stringify(this.plugin.settings.fileTreeColoring, null, 2);
-        const blob = new Blob([data], { type: "application/json" });
-        const url = URL.createObjectURL(blob);
-
-        const link = document.createElement("a");
-        link.href = url;
-        link.download = "file-tree-color-settings.json";
-        document.body.appendChild(link);
-        link.click();
-        link.remove();
-        URL.revokeObjectURL(url);
-
-        new Notice("Exported settings.");
-    }
-
-    private async importSettingsJson(rerender: () => void): Promise<void> {
-        const input = document.createElement("input");
-        input.type = "file";
-        input.accept = ".json,application/json";
-
-        input.addEventListener("change", () => {
-            const file = input.files?.[0];
-            if (!file) {
-                return;
-            }
-
-            void (async () => {
-                try {
-                    const raw = await readFileAsText(file);
-                    const parsed = JSON.parse(raw) as Partial<FileTreeColorSettings>;
-                    this.plugin.settings.fileTreeColoring = normalizeFileTreeColorSettings(parsed);
-                    await this.saveAndRefresh();
-                    rerender();
-                    new Notice("Imported settings successfully.");
-                } catch (error) {
-                    console.error(error);
-                    new Notice("Failed to import settings. Invalid JSON file.");
-                }
-            })();
-        });
-
-        input.click();
     }
 }

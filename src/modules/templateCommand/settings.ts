@@ -66,7 +66,7 @@ export class TemplateCommandSettingsRenderer {
             .setName("Trigger symbol")
             .setDesc("One character used to open template suggestions.")
             .addText((text) => {
-                text.inputEl.addClass("wop-responsive-input");
+                text.inputEl.addClass("wop-path-input");
                 text.setPlaceholder("!")
                     .setValue(this.plugin.settings.templateCommand.trigger)
                     .onChange(async (value) => {
@@ -95,7 +95,7 @@ export class TemplateCommandSettingsRenderer {
             .setName("Template folder")
             .setDesc("Folder path to scan for template files. Example: templates/")
             .addText((text) => {
-                text.inputEl.addClass("wop-responsive-input");
+                text.inputEl.addClass("wop-path-input");
                 text.setPlaceholder("templates/")
                     .setValue(this.plugin.settings.templateCommand.templateFolder)
                     .onChange(async (value) => {
