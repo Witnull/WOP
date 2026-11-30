@@ -26,10 +26,6 @@ interface WikilinkSuggestionItem {
     path: string;
 }
 
-function isBoundaryChar(char: string): boolean {
-    return /[\s.,!?;:()\[\]{}"'`]/.test(char);
-}
-
 function isFenceLine(line: string): boolean {
     const trimmed = line.trim();
     return trimmed.startsWith("```") || trimmed.startsWith("~~~");
@@ -43,20 +39,6 @@ function isInsideFencedCodeBlock(editor: Editor, lineNumber: number): boolean {
         }
     }
     return inFence;
-}
-
-function buildTitleIndex(files: TFile[]): Map<string, string[]> {
-    const index = new Map<string, string[]>();
-    for (const file of files) {
-        if (file.extension.toLowerCase() !== "md") {
-            continue;
-        }
-        const lower = file.basename.toLowerCase();
-        const list = index.get(lower) ?? [];
-        list.push(file.basename);
-        index.set(lower, list);
-    }
-    return index;
 }
 
 function sanitizeNoteTitle(input: string): string {
@@ -150,12 +132,6 @@ export class MagicWikilinkModule {
 
     register(): void {
         this.plugin.registerEditorSuggest(new MagicWikilinkSuggest(this.plugin));
-
-        this.plugin.registerEvent(
-            this.plugin.app.workspace.on("editor-change", (editor: Editor) => {
-                this.onEditorChange(editor);
-            }),
-        );
 
         this.plugin.registerEvent(
             this.plugin.app.workspace.on("editor-menu", (menu: Menu, editor: Editor) => {
@@ -272,66 +248,6 @@ export class MagicWikilinkModule {
                 new Notice(`Cannot create folder '${folderPath}' because '${current}' is a file.`);
                 return;
             }
-        }
-    }
-
-    private onEditorChange(editor: Editor): void {
-        if (this.applyingAutoReplace) {
-            return;
-        }
-
-        const settings = this.plugin.settings.magicWikilink;
-        if (!settings.enabled || !settings.autoConvertOnBoundary) {
-            return;
-        }
-
-        const cursor = editor.getCursor();
-        if (isInsideFencedCodeBlock(editor, cursor.line)) {
-            return;
-        }
-        const line = editor.getLine(cursor.line);
-        const beforeCursor = line.substring(0, cursor.ch);
-        if (beforeCursor.length < 2) {
-            return;
-        }
-
-        const lastChar = beforeCursor.substring(beforeCursor.length - 1);
-        if (!isBoundaryChar(lastChar)) {
-            return;
-        }
-
-        const withoutBoundary = beforeCursor.substring(0, beforeCursor.length - 1);
-        const match = withoutBoundary.match(/(^|[\s([{"'`])([^\s\[\]]+)$/);
-        if (!match) {
-            return;
-        }
-
-        const keyword = match[2] ?? "";
-        if (!keyword || keyword.length < settings.minCharsForSuggest) {
-            return;
-        }
-
-        const tokenStart = withoutBoundary.length - keyword.length;
-        if (tokenStart >= 2 && withoutBoundary.substring(tokenStart - 2, tokenStart) === "[[") {
-            return;
-        }
-
-        const files = this.plugin.app.vault.getMarkdownFiles();
-        const titleIndex = buildTitleIndex(files);
-        const candidates = titleIndex.get(keyword.toLowerCase()) ?? [];
-        if (candidates.length !== 1) {
-            return;
-        }
-
-        const targetTitle = candidates[0];
-        const from = { line: cursor.line, ch: tokenStart };
-        const to = { line: cursor.line, ch: tokenStart + keyword.length };
-
-        this.applyingAutoReplace = true;
-        try {
-            editor.replaceRange(`[[${targetTitle}]]`, from, to);
-        } finally {
-            this.applyingAutoReplace = false;
         }
     }
 }
