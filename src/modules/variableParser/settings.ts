@@ -103,7 +103,7 @@ export class VariableParserSettingsRenderer {
             .addButton((button) =>
                 button.setButtonText("+ Add rule").setCta().onClick(async () => {
                     const nextNumber = this.plugin.settings.variableParser.rules.length + 1;
-                    this.plugin.settings.variableParser.rules.push({
+                    this.plugin.settings.variableParser.rules.unshift({
                         id: `rule-${Date.now().toString(36)}-${nextNumber}`,
                         pattern: "",
                         replacement: "",

@@ -1,4 +1,5 @@
-import { Setting } from "obsidian";
+import { App, Setting } from "obsidian";
+import { addVaultFolderPickerSetting, addVaultNotePickerSetting } from "../../utils/vaultPickers";
 
 export interface InstaNoteSettings {
     enabled: boolean;
@@ -29,6 +30,7 @@ export const DEFAULT_INSTA_NOTE_SETTINGS: InstaNoteSettings = {
 };
 
 interface InstaNoteSettingsPluginApi {
+    app: App;
     settings: {
         instaNote: InstaNoteSettings;
     };
@@ -87,7 +89,7 @@ export class InstaNoteSettingsRenderer {
 
         new Setting(containerEl)
             .setName("Enable insta note")
-            .setDesc("Register Insta Note in the floating assistant dot and Command Palette.")
+            .setDesc("Register Insta Note in the floating assistant dot and Command Palette. Supports Auto Folder Note when pasting images.")
             .addToggle((toggle) =>
                 toggle.setValue(cfg.enabled).onChange(async (value) => {
                     cfg.enabled = value;
@@ -95,33 +97,25 @@ export class InstaNoteSettingsRenderer {
                 }),
             );
 
-        new Setting(containerEl)
-            .setName("Default folder")
-            .setDesc("Vault folder where newly created Insta Notes are saved. Leave empty for vault root.")
-            .addText((text) => {
-                text.inputEl.addClass("wop-path-input");
-                return text
-                    .setPlaceholder("Leave empty for vault root")
-                    .setValue(cfg.defaultFolder)
-                    .onChange(async (value) => {
-                        cfg.defaultFolder = cleanVaultPath(value);
-                        await this.plugin.saveSettings();
-                    });
-            });
+        addVaultFolderPickerSetting(containerEl, this.plugin.app, {
+            name: "Default folder",
+            desc: "Vault folder where newly created Insta Notes are saved.",
+            value: cfg.defaultFolder,
+            onSelect: async (folderPath) => {
+                cfg.defaultFolder = cleanVaultPath(folderPath);
+                await this.plugin.saveSettings();
+            },
+        });
 
-        new Setting(containerEl)
-            .setName("Default open page")
-            .setDesc("Optional note path or name to open automatically when Insta Note launches (e.g. Scratchpad.md).")
-            .addText((text) => {
-                text.inputEl.addClass("wop-path-input");
-                return text
-                    .setPlaceholder("Optional (e.g. Notes/Scratchpad.md)")
-                    .setValue(cfg.defaultOpenPage)
-                    .onChange(async (value) => {
-                        cfg.defaultOpenPage = cleanVaultPath(value);
-                        await this.plugin.saveSettings();
-                    });
-            });
+        addVaultNotePickerSetting(containerEl, this.plugin.app, {
+            name: "Default open page",
+            desc: "Optional note to open automatically when Insta Note launches (used when restore-last-tab is off or empty).",
+            value: cfg.defaultOpenPage,
+            onSelect: async (notePath) => {
+                cfg.defaultOpenPage = cleanVaultPath(notePath);
+                await this.plugin.saveSettings();
+            },
+        });
 
         new Setting(containerEl)
             .setName("Restore last opened tab")

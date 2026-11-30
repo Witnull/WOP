@@ -642,3 +642,51 @@
     margin-left: 6px;
     margin-right: 2px;
 }
+
+
+/* ===== Clear File Tree Hierarchy: Parent Folder vs Child Folder vs Note ===== */
+.wop-filetree-folder-root {
+    font-weight: 700;
+    border-left: 3px solid var(--wop-filetree-accent);
+    margin-top: 4px;
+    margin-bottom: 2px;
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+}
+
+.wop-filetree-folder-child {
+    font-weight: 600;
+    border-left: 3px solid var(--wop-filetree-accent);
+    margin-top: 1px;
+    margin-bottom: 1px;
+    border-radius: 6px;
+}
+
+.wop-filetree-note {
+    font-weight: 400;
+    border-left: 2px solid var(--wop-filetree-accent);
+    border-radius: 4px;
+    margin-top: 1px;
+    margin-bottom: 1px;
+}
+
+.wop-filetree-folder .nav-folder-collapse-indicator {
+    color: var(--wop-filetree-text) !important;
+    opacity: 0.9;
+}
+
+/* ===== Vault Picker Selected Value Badge ===== */
+.wop-picker-value {
+    display: inline-flex;
+    align-items: center;
+    max-width: 240px;
+    padding: 4px 10px;
+    border-radius: 6px;
+    background: var(--background-primary-alt);
+    border: 1px solid var(--background-modifier-border);
+    color: var(--text-normal);
+    font-family: var(--font-monospace);
+    font-size: var(--font-ui-smaller);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}

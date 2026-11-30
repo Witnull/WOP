@@ -1,4 +1,5 @@
-import { App, Notice, Setting, TFolder, normalizePath } from "obsidian";
+import { App, Notice, Setting } from "obsidian";
+import { addVaultFolderPickerSetting } from "../../utils/vaultPickers";
 
 interface TemplateSettingsPluginApi {
     app: App;
@@ -6,16 +7,6 @@ interface TemplateSettingsPluginApi {
         templateCommand: TemplateCommandSettings;
     };
     saveSettings: () => Promise<void>;
-}
-
-function doesTemplateFolderExist(app: App, folderPath: string): boolean {
-    const normalized = normalizePath(folderPath.trim()).replace(/^\/+|\/+$/g, "");
-    if (!normalized) {
-        return false;
-    }
-
-    const file = app.vault.getAbstractFileByPath(normalized);
-    return file instanceof TFolder;
 }
 
 export interface TemplateCommandSettings {
@@ -34,13 +25,12 @@ export function normalizeTemplateCommandSettings(
     data: Partial<TemplateCommandSettings> | null | undefined,
 ): TemplateCommandSettings {
     const rawFolder = (data?.templateFolder ?? DEFAULT_TEMPLATE_COMMAND_SETTINGS.templateFolder).trim();
-    const folder = rawFolder.length > 0 ? rawFolder : DEFAULT_TEMPLATE_COMMAND_SETTINGS.templateFolder;
     return {
         enabled: data?.enabled ?? DEFAULT_TEMPLATE_COMMAND_SETTINGS.enabled,
         trigger:
             (data?.trigger ?? DEFAULT_TEMPLATE_COMMAND_SETTINGS.trigger).slice(0, 1) ||
             DEFAULT_TEMPLATE_COMMAND_SETTINGS.trigger,
-        templateFolder: folder,
+        templateFolder: rawFolder,
     };
 }
 
@@ -66,7 +56,7 @@ export class TemplateCommandSettingsRenderer {
             .setName("Trigger symbol")
             .setDesc("One character used to open template suggestions.")
             .addText((text) => {
-                text.inputEl.addClass("wop-path-input");
+                text.inputEl.addClass("wop-responsive-input");
                 text.setPlaceholder("!")
                     .setValue(this.plugin.settings.templateCommand.trigger)
                     .onChange(async (value) => {
@@ -91,25 +81,14 @@ export class TemplateCommandSettingsRenderer {
                 return text;
             });
 
-        new Setting(containerEl)
-            .setName("Template folder")
-            .setDesc("Folder path to scan for template files. Example: templates/")
-            .addText((text) => {
-                text.inputEl.addClass("wop-path-input");
-                text.setPlaceholder("templates/")
-                    .setValue(this.plugin.settings.templateCommand.templateFolder)
-                    .onChange(async (value) => {
-                        this.plugin.settings.templateCommand.templateFolder = value.trim();
-                        await this.plugin.saveSettings();
-                    });
-                // Validate on blur with a non-blocking Notice instead of a modal on every keystroke.
-                text.inputEl.addEventListener("blur", () => {
-                    const folder = text.getValue().trim();
-                    if (folder && !doesTemplateFolderExist(this.plugin.app, folder)) {
-                        new Notice(`Template folder '${folder}' does not exist in your vault yet.`);
-                    }
-                });
-                return text;
-            });
+        addVaultFolderPickerSetting(containerEl, this.plugin.app, {
+            name: "Template folder",
+            desc: "Select an existing vault folder containing your template files.",
+            value: this.plugin.settings.templateCommand.templateFolder.replace(/\/+$/, ""),
+            onSelect: async (folderPath) => {
+                this.plugin.settings.templateCommand.templateFolder = folderPath ? `${folderPath}/` : "";
+                await this.plugin.saveSettings();
+            },
+        });
     }
 }

@@ -1,4 +1,5 @@
-import { Notice, Setting } from "obsidian";
+import { App, Notice, Setting } from "obsidian";
+import { addVaultFolderPickerSetting, browseLocalFile } from "../../utils/vaultPickers";
 import {
     testFasterWhisper,
     testLlamaCli,
@@ -74,11 +75,22 @@ export const DEFAULT_TRANSCRIBE_SETTINGS: TranscribeSettings = {
 };
 
 interface TranscribeSettingsPluginApi {
+    app: App;
     settings: {
         transcribe: TranscribeSettings;
     };
     saveSettings: () => Promise<void>;
 }
+
+const EXE_FILTERS = [
+    { name: "Executables", extensions: ["exe", "bat", "cmd", "sh"] },
+    { name: "All files", extensions: ["*"] },
+];
+
+const MODEL_FILTERS = [
+    { name: "GGUF / GGML Models", extensions: ["gguf", "bin"] },
+    { name: "All files", extensions: ["*"] },
+];
 
 function toInt(value: unknown, fallback: number, min: number, max: number): number {
     const parsed = Number(value);
@@ -172,15 +184,68 @@ export class TranscribeSettingsRenderer {
 
         void fn()
             .then((res) => {
-                new Notice(res.ok ? `OK: ${res.message}` : `Failed: ${res.message}`, 7000);
+                new Notice(res.ok ? `OK: ${res.message}` : `Failed: ${res.message}`, 8000);
             })
             .catch((err) => {
-                new Notice(`Test error: ${err instanceof Error ? err.message : String(err)}`, 7000);
+                new Notice(`Failed: ${err instanceof Error ? err.message : String(err)}`, 8000);
             })
             .finally(() => {
                 buttonEl.disabled = false;
                 buttonEl.textContent = originalText;
             });
+    }
+
+    private addFileBrowseSetting(
+        containerEl: HTMLElement,
+        options: {
+            name: string;
+            desc?: string;
+            placeholder: string;
+            value: string;
+            dialogTitle: string;
+            filters: Array<{ name: string; extensions: string[] }>;
+            onChange: (nextVal: string) => Promise<void>;
+            onTest?: () => Promise<{ ok: boolean; message: string }>;
+        },
+    ): void {
+        const setting = new Setting(containerEl).setName(options.name);
+        if (options.desc) {
+            setting.setDesc(options.desc);
+        }
+
+        let textRef: { setValue: (v: string) => unknown } | null = null;
+        setting.addText((text) => {
+            textRef = text;
+            text.inputEl.addClass("wop-path-input");
+            return text
+                .setPlaceholder(options.placeholder)
+                .setValue(options.value)
+                .onChange(async (value) => {
+                    await options.onChange(value.trim());
+                });
+        });
+
+        setting.addButton((btn) =>
+            btn.setButtonText("Browse").onClick(async () => {
+                const picked = await browseLocalFile({
+                    title: options.dialogTitle,
+                    filters: options.filters,
+                });
+                if (picked) {
+                    textRef?.setValue(picked);
+                    await options.onChange(picked);
+                }
+            }),
+        );
+
+        if (options.onTest) {
+            const testFn = options.onTest;
+            setting.addButton((btn) =>
+                btn.setButtonText("Test").onClick(() => {
+                    this.runTestWithButton(btn.buttonEl, testFn);
+                }),
+            );
+        }
     }
 
     render(containerEl: HTMLElement, rerender: () => void): void {
@@ -196,38 +261,29 @@ export class TranscribeSettingsRenderer {
                 }),
             );
 
-        new Setting(containerEl)
-            .setName("Default folder")
-            .setDesc("Vault folder where synthesis notes are created. Leave empty for vault root.")
-            .addText((text) => {
-                text.inputEl.addClass("wop-path-input");
-                return text
-                    .setPlaceholder("Leave empty for vault root")
-                    .setValue(cfg.targetFolder)
-                    .onChange(async (value) => {
-                        cfg.targetFolder = value.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
-                        await this.plugin.saveSettings();
-                    });
-            });
+        addVaultFolderPickerSetting(containerEl, this.plugin.app, {
+            name: "Default folder",
+            desc: "Vault folder where synthesis notes are created.",
+            value: cfg.targetFolder,
+            onSelect: async (folderPath) => {
+                cfg.targetFolder = folderPath;
+                await this.plugin.saveSettings();
+            },
+        });
 
-        new Setting(containerEl)
-            .setName("yt-dlp executable path")
-            .setDesc("Full path or command name for yt-dlp (e.g. C:\\tools\\yt-dlp.exe). Test also verifies ffmpeg.")
-            .addText((text) => {
-                text.inputEl.addClass("wop-path-input");
-                return text
-                    .setPlaceholder("yt-dlp")
-                    .setValue(cfg.ytDlpPath)
-                    .onChange(async (value) => {
-                        cfg.ytDlpPath = value.trim() || "yt-dlp";
-                        await this.plugin.saveSettings();
-                    });
-            })
-            .addButton((btn) =>
-                btn.setButtonText("Test").onClick(() => {
-                    this.runTestWithButton(btn.buttonEl, () => testYtDlp(cfg));
-                }),
-            );
+        this.addFileBrowseSetting(containerEl, {
+            name: "yt-dlp executable path",
+            desc: "Select yt-dlp.exe (or leave 'yt-dlp' if on PATH). Test also verifies ffmpeg.",
+            placeholder: "yt-dlp",
+            value: cfg.ytDlpPath,
+            dialogTitle: "Select yt-dlp executable",
+            filters: EXE_FILTERS,
+            onChange: async (value) => {
+                cfg.ytDlpPath = value || "yt-dlp";
+                await this.plugin.saveSettings();
+            },
+            onTest: () => testYtDlp(cfg),
+        });
 
         containerEl.createEl("h4", { text: "Speech-to-Text Engine" });
 
@@ -248,38 +304,32 @@ export class TranscribeSettingsRenderer {
             );
 
         if (cfg.sttEngine === "whisper-cli") {
-            new Setting(containerEl)
-                .setName("whisper-cli executable path")
-                .setDesc("Test verifies both whisper-cli executable and the configured GGML/GGUF model file.")
-                .addText((text) => {
-                    text.inputEl.addClass("wop-path-input");
-                    return text
-                        .setPlaceholder("C:\\path\\to\\whisper-cli.exe")
-                        .setValue(cfg.whisperCliPath)
-                        .onChange(async (value) => {
-                            cfg.whisperCliPath = value.trim();
-                            await this.plugin.saveSettings();
-                        });
-                })
-                .addButton((btn) =>
-                    btn.setButtonText("Test").onClick(() => {
-                        this.runTestWithButton(btn.buttonEl, () => testWhisperCli(cfg));
-                    }),
-                );
+            this.addFileBrowseSetting(containerEl, {
+                name: "whisper-cli executable path",
+                desc: "Test verifies both whisper-cli executable and the configured GGML/GGUF model file.",
+                placeholder: "C:\\path\\to\\whisper-cli.exe",
+                value: cfg.whisperCliPath,
+                dialogTitle: "Select whisper-cli executable",
+                filters: EXE_FILTERS,
+                onChange: async (value) => {
+                    cfg.whisperCliPath = value;
+                    await this.plugin.saveSettings();
+                },
+                onTest: () => testWhisperCli(cfg),
+            });
 
-            new Setting(containerEl)
-                .setName("whisper GGML/GGUF model path")
-                .setDesc("Path to ggml-large-v3-turbo.bin or compatible model file.")
-                .addText((text) => {
-                    text.inputEl.addClass("wop-path-input");
-                    return text
-                        .setPlaceholder("C:\\models\\ggml-large-v3-turbo.bin")
-                        .setValue(cfg.whisperModelPath)
-                        .onChange(async (value) => {
-                            cfg.whisperModelPath = value.trim();
-                            await this.plugin.saveSettings();
-                        });
-                });
+            this.addFileBrowseSetting(containerEl, {
+                name: "whisper GGML/GGUF model path",
+                desc: "Path to ggml-large-v3-turbo.bin or compatible model file.",
+                placeholder: "C:\\models\\ggml-large-v3-turbo.bin",
+                value: cfg.whisperModelPath,
+                dialogTitle: "Select whisper GGML/GGUF model",
+                filters: MODEL_FILTERS,
+                onChange: async (value) => {
+                    cfg.whisperModelPath = value;
+                    await this.plugin.saveSettings();
+                },
+            });
         } else if (cfg.sttEngine === "whisper-server") {
             new Setting(containerEl)
                 .setName("whisper-server inference URL")
@@ -299,24 +349,19 @@ export class TranscribeSettingsRenderer {
                     }),
                 );
         } else {
-            new Setting(containerEl)
-                .setName("Python executable path")
-                .setDesc("Python environment where faster-whisper is installed. Test verifies package and CUDA devices.")
-                .addText((text) => {
-                    text.inputEl.addClass("wop-path-input");
-                    return text
-                        .setPlaceholder("python")
-                        .setValue(cfg.fasterWhisperPythonPath)
-                        .onChange(async (value) => {
-                            cfg.fasterWhisperPythonPath = value.trim() || "python";
-                            await this.plugin.saveSettings();
-                        });
-                })
-                .addButton((btn) =>
-                    btn.setButtonText("Test").onClick(() => {
-                        this.runTestWithButton(btn.buttonEl, () => testFasterWhisper(cfg));
-                    }),
-                );
+            this.addFileBrowseSetting(containerEl, {
+                name: "Python executable path",
+                desc: "Python environment where faster-whisper is installed. Test verifies package and CUDA devices.",
+                placeholder: "python",
+                value: cfg.fasterWhisperPythonPath,
+                dialogTitle: "Select Python executable",
+                filters: EXE_FILTERS,
+                onChange: async (value) => {
+                    cfg.fasterWhisperPythonPath = value || "python";
+                    await this.plugin.saveSettings();
+                },
+                onTest: () => testFasterWhisper(cfg),
+            });
 
             new Setting(containerEl)
                 .setName("faster-whisper model")
@@ -376,24 +421,19 @@ export class TranscribeSettingsRenderer {
             );
 
         if (cfg.llmMode === "llama-server") {
-            new Setting(containerEl)
-                .setName("llama-server executable path")
-                .setDesc("Path to llama-server.exe. Used when auto-managing the server lifecycle and for testing.")
-                .addText((text) => {
-                    text.inputEl.addClass("wop-path-input");
-                    return text
-                        .setPlaceholder("C:\\path\\to\\llama-server.exe")
-                        .setValue(cfg.llamaServerPath)
-                        .onChange(async (value) => {
-                            cfg.llamaServerPath = value.trim();
-                            await this.plugin.saveSettings();
-                        });
-                })
-                .addButton((btn) =>
-                    btn.setButtonText("Test").onClick(() => {
-                        this.runTestWithButton(btn.buttonEl, () => testLlamaServer(cfg));
-                    }),
-                );
+            this.addFileBrowseSetting(containerEl, {
+                name: "llama-server executable path",
+                desc: "Path to llama-server.exe. Used when auto-managing the server lifecycle and for testing.",
+                placeholder: "C:\\path\\to\\llama-server.exe",
+                value: cfg.llamaServerPath,
+                dialogTitle: "Select llama-server executable",
+                filters: EXE_FILTERS,
+                onChange: async (value) => {
+                    cfg.llamaServerPath = value;
+                    await this.plugin.saveSettings();
+                },
+                onTest: () => testLlamaServer(cfg),
+            });
 
             new Setting(containerEl)
                 .setName("Auto-start & stop llama-server per job")
@@ -419,38 +459,32 @@ export class TranscribeSettingsRenderer {
                         });
                 });
         } else {
-            new Setting(containerEl)
-                .setName("llama-cli executable path")
-                .addText((text) => {
-                    text.inputEl.addClass("wop-path-input");
-                    return text
-                        .setPlaceholder("C:\\path\\to\\llama-cli.exe")
-                        .setValue(cfg.llamaCliPath)
-                        .onChange(async (value) => {
-                            cfg.llamaCliPath = value.trim();
-                            await this.plugin.saveSettings();
-                        });
-                })
-                .addButton((btn) =>
-                    btn.setButtonText("Test").onClick(() => {
-                        this.runTestWithButton(btn.buttonEl, () => testLlamaCli(cfg));
-                    }),
-                );
+            this.addFileBrowseSetting(containerEl, {
+                name: "llama-cli executable path",
+                placeholder: "C:\\path\\to\\llama-cli.exe",
+                value: cfg.llamaCliPath,
+                dialogTitle: "Select llama-cli executable",
+                filters: EXE_FILTERS,
+                onChange: async (value) => {
+                    cfg.llamaCliPath = value;
+                    await this.plugin.saveSettings();
+                },
+                onTest: () => testLlamaCli(cfg),
+            });
         }
 
-        new Setting(containerEl)
-            .setName("Main GGUF model path")
-            .setDesc("Path to the GGUF model used by llama-server / llama-cli.")
-            .addText((text) => {
-                text.inputEl.addClass("wop-path-input");
-                return text
-                    .setPlaceholder("C:\\models\\model-q4_k_m.gguf")
-                    .setValue(cfg.llamaModelPath)
-                    .onChange(async (value) => {
-                        cfg.llamaModelPath = value.trim();
-                        await this.plugin.saveSettings();
-                    });
-            });
+        this.addFileBrowseSetting(containerEl, {
+            name: "Main GGUF model path",
+            desc: "Path to the GGUF model used by llama-server / llama-cli.",
+            placeholder: "C:\\models\\model-q4_k_m.gguf",
+            value: cfg.llamaModelPath,
+            dialogTitle: "Select main GGUF model",
+            filters: MODEL_FILTERS,
+            onChange: async (value) => {
+                cfg.llamaModelPath = value;
+                await this.plugin.saveSettings();
+            },
+        });
 
         if (cfg.llmMode === "llama-server") {
             new Setting(containerEl)
@@ -470,19 +504,18 @@ export class TranscribeSettingsRenderer {
                 );
 
             if (cfg.llamaMtpMode === "separate") {
-                new Setting(containerEl)
-                    .setName("Separate MTP / draft GGUF path")
-                    .setDesc("Path to the external MTP or draft GGUF passed via -md.")
-                    .addText((text) => {
-                        text.inputEl.addClass("wop-path-input");
-                        return text
-                            .setPlaceholder("C:\\models\\model-mtp-draft.gguf")
-                            .setValue(cfg.llamaMtpModelPath)
-                            .onChange(async (value) => {
-                                cfg.llamaMtpModelPath = value.trim();
-                                await this.plugin.saveSettings();
-                            });
-                    });
+                this.addFileBrowseSetting(containerEl, {
+                    name: "Separate MTP / draft GGUF path",
+                    desc: "Path to the external MTP or draft GGUF passed via -md.",
+                    placeholder: "C:\\models\\model-mtp-draft.gguf",
+                    value: cfg.llamaMtpModelPath,
+                    dialogTitle: "Select separate MTP / draft GGUF model",
+                    filters: MODEL_FILTERS,
+                    onChange: async (value) => {
+                        cfg.llamaMtpModelPath = value;
+                        await this.plugin.saveSettings();
+                    },
+                });
             }
 
             if (cfg.llamaMtpMode !== "off") {

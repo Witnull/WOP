@@ -62,6 +62,27 @@ export class InstaNoteModule {
             }),
         );
 
+        // Keep saved tab & default page paths synced when Auto Folder Note converts/renames a note.
+        this.plugin.registerEvent(
+            this.plugin.app.vault.on("rename", (file, oldPath) => {
+                if (!(file instanceof TFile)) {
+                    return;
+                }
+                let dirty = false;
+                if (this.plugin.settings.instaNote.lastOpenedNotePath === oldPath) {
+                    this.plugin.settings.instaNote.lastOpenedNotePath = file.path;
+                    dirty = true;
+                }
+                if (this.plugin.settings.instaNote.defaultOpenPage === oldPath) {
+                    this.plugin.settings.instaNote.defaultOpenPage = file.path;
+                    dirty = true;
+                }
+                if (dirty) {
+                    void this.plugin.saveSettings();
+                }
+            }),
+        );
+
         this.plugin.assistantDot?.registerMode({
             id: "insta-note",
             label: "Insta Note",

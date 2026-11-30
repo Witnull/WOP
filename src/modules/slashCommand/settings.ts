@@ -269,7 +269,7 @@ export class SlashModuleSettingsRenderer {
             .addButton((button) =>
                 button.setButtonText("+ Add cmd").setCta().onClick(async () => {
                     const nextNumber = group.commands.length + 1;
-                    group.commands.push({
+                    group.commands.unshift({
                         id: `${group.id}-cmd-${Date.now().toString(36)}-${nextNumber}`,
                         command: `command-${nextNumber}`,
                         alias: "",

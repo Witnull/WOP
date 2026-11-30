@@ -19,3 +19,4 @@ main.js
 .DS_Store
 
 build
+*.patch

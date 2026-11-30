@@ -245,9 +245,6 @@ export class FileTreeColoringModule {
         this.startObserver();
     }
 
-    /**
-     * Ensures every top-level folder has a fixed saved hex color (random only on first-time init).
-     */
     initializeMissingTopLevelColors(): void {
         const colors = this.plugin.settings.fileTreeColoring.folderColors;
         const seeds = this.plugin.settings.fileTreeColoring.folderSeeds;
@@ -262,7 +259,6 @@ export class FileTreeColoringModule {
             if (!key || colors[key]) {
                 continue;
             }
-            // Migrate legacy seed deterministically if present, otherwise pick a random initial color once.
             const legacySeed = seeds[key];
             colors[key] = legacySeed
                 ? safeBackgroundColor(this.createBaseHsl(`${key}:${legacySeed}`))
@@ -336,8 +332,15 @@ export class FileTreeColoringModule {
     private clearStyles(): void {
         const items = document.querySelectorAll<HTMLElement>(FILE_EXPLORER_SELECTOR);
         items.forEach((item) => {
-            item.classList.remove("wop-filetree-colored", "wop-filetree-folder", "wop-filetree-note");
+            item.classList.remove(
+                "wop-filetree-colored",
+                "wop-filetree-folder",
+                "wop-filetree-folder-root",
+                "wop-filetree-folder-child",
+                "wop-filetree-note",
+            );
             item.style.removeProperty("--wop-filetree-bg");
+            item.style.removeProperty("--wop-filetree-accent");
             item.style.removeProperty("--wop-filetree-text");
         });
     }
@@ -364,11 +367,20 @@ export class FileTreeColoringModule {
     }
 
     private applyFolderStyle(item: HTMLElement, folderPath: string): void {
+        const depth = folderDepth(folderPath);
         const color = this.getFolderColor(folderPath);
+        const baseOpacity = this.plugin.settings.fileTreeColoring.backgroundOpacity;
+        // Parent folders get full opacity; child subfolders step down clearly.
+        const effectiveOpacity = depth === 0 ? baseOpacity : clamp(baseOpacity * 0.52, 0.14, 0.65);
+
         this.applyElementStyle(item, {
-            background: color,
+            background: applyColorOpacity(color, effectiveOpacity),
+            accent: applyColorOpacity(color, 0.92),
             text: this.getTextColor(folderPath),
-            className: "wop-filetree-folder",
+            classes: [
+                "wop-filetree-folder",
+                depth === 0 ? "wop-filetree-folder-root" : "wop-filetree-folder-child",
+            ],
         });
     }
 
@@ -376,11 +388,15 @@ export class FileTreeColoringModule {
         const parentPath = normalizePath(file.parent?.path ?? "");
         const color = parentPath ? this.getFolderColor(parentPath) : this.getRootFileColor(file.path);
         const text = parentPath ? this.getTextColor(parentPath) : this.getTextColor(file.path);
+        const baseOpacity = this.plugin.settings.fileTreeColoring.backgroundOpacity;
+        // Notes use a much lighter tint so files are immediately distinct from folders.
+        const noteOpacity = clamp(baseOpacity * 0.22, 0.07, 0.26);
 
         this.applyElementStyle(item, {
-            background: color,
+            background: applyColorOpacity(color, noteOpacity),
+            accent: applyColorOpacity(color, 0.55),
             text,
-            className: "wop-filetree-note",
+            classes: ["wop-filetree-note"],
         });
     }
 
@@ -388,14 +404,20 @@ export class FileTreeColoringModule {
         item: HTMLElement,
         options: {
             background: string;
+            accent: string;
             text: string;
-            className: string;
+            classes: string[];
         },
     ): void {
-        const opacity = this.plugin.settings.fileTreeColoring.backgroundOpacity;
-        item.classList.remove("wop-filetree-folder", "wop-filetree-note");
-        item.classList.add("wop-filetree-colored", options.className);
-        item.style.setProperty("--wop-filetree-bg", applyColorOpacity(options.background, opacity));
+        item.classList.remove(
+            "wop-filetree-folder",
+            "wop-filetree-folder-root",
+            "wop-filetree-folder-child",
+            "wop-filetree-note",
+        );
+        item.classList.add("wop-filetree-colored", ...options.classes);
+        item.style.setProperty("--wop-filetree-bg", options.background);
+        item.style.setProperty("--wop-filetree-accent", options.accent);
         item.style.setProperty("--wop-filetree-text", options.text);
     }
 
@@ -426,7 +448,6 @@ export class FileTreeColoringModule {
 
         let baseHex = colors[rootPath];
         if (!baseHex) {
-            // First-time init for a newly created folder: assign once and persist as fixed.
             const legacySeed = this.plugin.settings.fileTreeColoring.folderSeeds[rootPath];
             baseHex = legacySeed
                 ? safeBackgroundColor(this.createBaseHsl(`${rootPath}:${legacySeed}`))
@@ -442,16 +463,15 @@ export class FileTreeColoringModule {
             const rgb = hexToRgb(baseHex);
             if (rgb) {
                 const baseHsl = rgbToHsl(rgb);
-                // Smooth deterministic shade shift per nesting depth from the fixed parent color.
-                const lightnessStep = Math.min(24, depth * 6);
+                const lightnessStep = Math.min(26, depth * 7);
                 const adjustedLightness =
                     baseHsl.lightness > 45
-                        ? clamp(baseHsl.lightness - lightnessStep, 20, 80)
-                        : clamp(baseHsl.lightness + lightnessStep, 20, 80);
+                        ? clamp(baseHsl.lightness - lightnessStep, 20, 82)
+                        : clamp(baseHsl.lightness + lightnessStep, 20, 82);
                 result = rgbToHex(
                     hslToRgb({
                         hue: baseHsl.hue,
-                        saturation: clamp(baseHsl.saturation - depth * 3, 20, 95),
+                        saturation: clamp(baseHsl.saturation - depth * 5, 22, 95),
                         lightness: adjustedLightness,
                     }),
                 );

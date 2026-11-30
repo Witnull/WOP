@@ -1,6 +1,8 @@
-import { Setting } from "obsidian";
+import { App, Setting } from "obsidian";
+import { addVaultFolderPickerSetting } from "../../utils/vaultPickers";
 
 interface MagicWikilinkSettingsPluginApi {
+    app: App;
     settings: {
         magicWikilink: MagicWikilinkSettings;
     };
@@ -69,7 +71,7 @@ export class MagicWikilinkSettingsRenderer {
             .setName("Minimum chars for suggestions")
             .setDesc("How many characters are needed before the suggestion popup appears (1–12).")
             .addText((text) => {
-                text.inputEl.addClass("wop-path-input");
+                text.inputEl.addClass("wop-responsive-input");
                 text.setPlaceholder("2")
                     .setValue(String(this.plugin.settings.magicWikilink.minCharsForSuggest))
                     .onChange(async (value) => {
@@ -93,7 +95,7 @@ export class MagicWikilinkSettingsRenderer {
             .setName("Maximum suggestions")
             .setDesc("Maximum wikilink suggestions shown in the popup (1–20).")
             .addText((text) => {
-                text.inputEl.addClass("wop-path-input");
+                text.inputEl.addClass("wop-responsive-input");
                 text.setPlaceholder("8")
                     .setValue(String(this.plugin.settings.magicWikilink.maxSuggestions))
                     .onChange(async (value) => {
@@ -123,18 +125,14 @@ export class MagicWikilinkSettingsRenderer {
                 }),
             );
 
-        new Setting(containerEl)
-            .setName("New note folder")
-            .setDesc("Fallback folder when source-note location cannot be resolved. Leave empty to use vault root.")
-            .addText((text) => {
-                text.inputEl.addClass("wop-path-input");
-                return text
-                    .setPlaceholder("")
-                    .setValue(this.plugin.settings.magicWikilink.newNoteFolder)
-                    .onChange(async (value) => {
-                        this.plugin.settings.magicWikilink.newNoteFolder = value.trim();
-                        await this.plugin.saveSettings();
-                    });
-            });
+        addVaultFolderPickerSetting(containerEl, this.plugin.app, {
+            name: "New note folder",
+            desc: "Fallback folder when source-note location cannot be resolved.",
+            value: this.plugin.settings.magicWikilink.newNoteFolder,
+            onSelect: async (folderPath) => {
+                this.plugin.settings.magicWikilink.newNoteFolder = folderPath;
+                await this.plugin.saveSettings();
+            },
+        });
     }
 }

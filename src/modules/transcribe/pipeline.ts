@@ -142,6 +142,17 @@ export function killProcessTree(child: ChildProcess | null | undefined): Promise
     });
 }
 
+function formatSpawnError(command: string, err: unknown): string {
+    const code = (err as { code?: string } | null)?.code;
+    if (code === "ENOENT") {
+        return `Executable not found: "${command}". Use Browse to select the full .exe path or add it to Windows PATH.`;
+    }
+    if (code === "EACCES" || code === "EPERM") {
+        return `Permission denied executing "${command}". Check file permissions or antivirus settings.`;
+    }
+    return err instanceof Error ? err.message : String(err);
+}
+
 function runQuickCommand(command: string, args: string[], timeoutMs = 15000): Promise<{ code: number | null; stdout: string; stderr: string }> {
     return new Promise((resolve, reject) => {
         const child = spawn(command, args, { windowsHide: true });
@@ -149,11 +160,16 @@ function runQuickCommand(command: string, args: string[], timeoutMs = 15000): Pr
         let stderr = "";
         let settled = false;
 
+        const finalizeKill = async (): Promise<void> => {
+            await killProcessTree(child);
+        };
+
         const timer = setTimeout(() => {
             if (!settled) {
                 settled = true;
-                void killProcessTree(child);
-                reject(new Error(`Timed out running ${command}`));
+                void finalizeKill().finally(() => {
+                    reject(new Error(`Timed out running "${command}" after ${Math.round(timeoutMs / 1000)}s.`));
+                });
             }
         }, timeoutMs);
 
@@ -167,14 +183,19 @@ function runQuickCommand(command: string, args: string[], timeoutMs = 15000): Pr
             if (!settled) {
                 settled = true;
                 clearTimeout(timer);
-                reject(err);
+                void finalizeKill().finally(() => {
+                    reject(new Error(formatSpawnError(command, err)));
+                });
             }
         });
         child.on("close", (code) => {
             if (!settled) {
                 settled = true;
                 clearTimeout(timer);
-                resolve({ code, stdout, stderr });
+                // Always ensure child tree is terminated so zero VRAM/handles linger after tests.
+                void finalizeKill().finally(() => {
+                    resolve({ code, stdout, stderr });
+                });
             }
         });
     });
@@ -247,9 +268,10 @@ export async function testWhisperServer(settings: TranscribeSettings): Promise<E
 
 export async function testFasterWhisper(settings: TranscribeSettings): Promise<ExecutableTestResult> {
     const checkScript = [
-        "import faster_whisper, ctranslate2",
+        "import gc, faster_whisper, ctranslate2",
         "cuda = ctranslate2.get_cuda_device_count()",
         "print(f'faster-whisper {faster_whisper.__version__}, CUDA GPUs: {cuda}')",
+        "gc.collect()",
     ].join("; ");
 
     const res = await runQuickCommand(settings.fasterWhisperPythonPath, ["-c", checkScript], 20000);
@@ -433,7 +455,7 @@ export class TranscribePipelineRunner {
             child.on("error", (err) => {
                 this.activeProcesses.delete(child);
                 void killProcessTree(child);
-                reject(err);
+                reject(new Error(formatSpawnError(command, err)));
             });
 
             child.on("close", (code) => {
