@@ -567,8 +567,8 @@ export class TranscribeSettingsRenderer {
 
             if (cfg.llamaMtpMode !== "off") {
                 new Setting(containerEl)
-                    .setName("MTP n-max (--draft-max)")
-                    .setDesc("Maximum draft/MTP tokens per step (default: 4).")
+                    .setName("MTP n-max (--spec-draft-n-max)")
+                    .setDesc("Passed with --spec-type draft-mtp --spec-draft-n-max N (default: 4).")
                     .addText((text) => {
                         text.setValue(String(cfg.llamaMtpMax)).onChange(async (value) => {
                             if (!value.trim()) {

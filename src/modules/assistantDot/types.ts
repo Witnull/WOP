@@ -33,6 +33,8 @@ export interface DotModePanelConfig {
     onSubmit: (value: string) => void | Promise<void>;
     /** Handler called when the user clicks an item in the recent list. */
     onItemClick: (itemId: string) => void | Promise<void>;
+    /** Optional handler called when the user clicks Retry on a failed item. */
+    onItemRetry?: (itemId: string) => void | Promise<void>;
 }
 
 export interface AssistantDotMode {

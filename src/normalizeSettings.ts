@@ -11,6 +11,8 @@ import { normalizeAssistantDotSettings } from "./modules/assistantDot/settings";
 import { normalizeInstaNoteSettings } from "./modules/instaNote/settings";
 import { normalizeTranscribeSettings } from "./modules/transcribe/settings";
 
+import { normalizeHomepageSettings } from "./modules/homepage/settings";
+
 export function normalizeSettings(value: unknown): MyPluginSettings {
     const data = mergeSettings(DEFAULT_SETTINGS, value);
     // Seed maps have dynamic keys rather than a fixed default shape.
@@ -27,5 +29,6 @@ export function normalizeSettings(value: unknown): MyPluginSettings {
         assistantDot: normalizeAssistantDotSettings(data.assistantDot),
         instaNote: normalizeInstaNoteSettings(data.instaNote),
         transcribe: normalizeTranscribeSettings(data.transcribe),
+        homepage: normalizeHomepageSettings(data.homepage),
     };
 }

@@ -690,3 +690,14 @@
     overflow: hidden;
     text-overflow: ellipsis;
 }
+
+
+/* ===== Folder Notes Explorer Decorations ===== */
+.wop-hidden-folder-note {
+    display: none !important;
+}
+
+.wop-has-folder-note .nav-folder-title-content {
+    text-decoration: underline;
+    text-underline-offset: 3px;
+}

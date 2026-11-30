@@ -13,6 +13,8 @@ import { AssistantDotModule } from "./modules/assistantDot/assistantDot";
 import { InstaNoteModule } from "./modules/instaNote/instaNote";
 import { TranscribeModule } from "./modules/transcribe/transcribe";
 
+import { HomepageModule } from "./modules/homepage/homepage";
+
 export default class MyPlugin extends Plugin {
 	settings!: MyPluginSettings;
 	fileTreeColoring!: FileTreeColoringModule;
@@ -20,6 +22,7 @@ export default class MyPlugin extends Plugin {
 	assistantDot!: AssistantDotModule;
 	instaNote!: InstaNoteModule;
 	transcribe!: TranscribeModule;
+	homepage!: HomepageModule;
 	private saveQueue: Promise<void> = Promise.resolve();
 
 	async onload() {
@@ -45,11 +48,15 @@ export default class MyPlugin extends Plugin {
 		this.transcribe = new TranscribeModule(this);
 		this.transcribe.register();
 
+		this.homepage = new HomepageModule(this);
+		this.homepage.register();
+
 		// Add plugin settings UI for triggers and command lists.
 		this.addSettingTab(new WopSettingTab(this.app, this));
 	}
 
 	onunload() {
+		this.homepage?.destroy();
 		this.transcribe?.destroy();
 		this.instaNote?.destroy();
 		this.assistantDot?.destroy();

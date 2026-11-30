@@ -320,6 +320,25 @@ export function buildFloatingDotHtml(bridgeBaseUrl: string, token: string): stri
     background: rgba(239, 68, 68, 0.22);
     color: #fca5a5;
   }
+  .job-actions {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+  .job-retry-btn {
+    border: 0.5px solid rgba(255, 255, 255, 0.2);
+    background: rgba(124, 111, 247, 0.28);
+    color: #e0e7ff;
+    font-size: 10px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 999px;
+    cursor: pointer;
+  }
+  .job-retry-btn:hover {
+    background: rgba(124, 111, 247, 0.55);
+  }
   .empty-state {
     font-size: 11px;
     color: var(--muted);
@@ -574,7 +593,22 @@ export function buildFloatingDotHtml(bridgeBaseUrl: string, token: string): stri
                 : Math.round(item.progress) + "%";
 
           row.appendChild(main);
-          row.appendChild(status);
+          const rightWrap = document.createElement("div");
+          rightWrap.className = "job-actions";
+          if (item.status === "error") {
+            const retryBtn = document.createElement("button");
+            retryBtn.type = "button";
+            retryBtn.className = "job-retry-btn";
+            retryBtn.textContent = "Retry";
+            retryBtn.addEventListener("click", (evt) => {
+              evt.stopPropagation();
+              setView("collapsed");
+              post("/mode/retry", { modeId: mode.id, itemId: item.id });
+            });
+            rightWrap.appendChild(retryBtn);
+          }
+          rightWrap.appendChild(status);
+          row.appendChild(rightWrap);
           row.addEventListener("click", () => {
             setView("collapsed");
             post("/mode/item", { modeId: mode.id, itemId: item.id });

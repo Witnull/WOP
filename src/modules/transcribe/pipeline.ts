@@ -401,17 +401,25 @@ function buildLlamaServerArgs(settings: TranscribeSettings, host: string, port: 
         args.push("-fa", "on");
     }
 
+    // Latest llama.cpp (2026) speculative MTP flags: --spec-type draft-mtp & --spec-draft-n-max.
     if (settings.llamaMtpMode === "separate" && settings.llamaMtpModelPath) {
         args.push(
             "-md",
             settings.llamaMtpModelPath,
-            "-ngld",
+            "--spec-type",
+            "draft-mtp",
+            "--spec-draft-ngl",
             String(settings.llamaNgl),
-            "--draft-max",
+            "--spec-draft-n-max",
             String(settings.llamaMtpMax),
         );
     } else if (settings.llamaMtpMode === "builtin") {
-        args.push("--draft-max", String(settings.llamaMtpMax));
+        args.push(
+            "--spec-type",
+            "draft-mtp",
+            "--spec-draft-n-max",
+            String(settings.llamaMtpMax),
+        );
     }
 
     return args;

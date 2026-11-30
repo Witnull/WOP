@@ -437,6 +437,12 @@ export class AssistantDotModule {
         if (pathname === "/mode/item" && mode.panel) {
             const itemId = typeof payload.itemId === "string" ? payload.itemId : "";
             void mode.panel.onItemClick(itemId);
+            return;
+        }
+
+        if (pathname === "/mode/retry" && mode.panel?.onItemRetry) {
+            const itemId = typeof payload.itemId === "string" ? payload.itemId : "";
+            void mode.panel.onItemRetry(itemId);
         }
     }
 

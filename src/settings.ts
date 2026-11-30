@@ -61,6 +61,12 @@ import {
     TranscribeSettingsRenderer,
     normalizeTranscribeSettings,
 } from "./modules/transcribe/settings";
+import {
+    DEFAULT_HOMEPAGE_SETTINGS,
+    HomepageSettings,
+    HomepageSettingsRenderer,
+    normalizeHomepageSettings,
+} from "./modules/homepage/settings";
 
 const MODULE_SLASH = "slash";
 const MODULE_VARIABLE_PARSER = "variable-parser";
@@ -72,6 +78,7 @@ const MODULE_AUTO_FOLDERNOTE_N_RENAME = "folder-note-n-rename";
 const MODULE_ASSISTANT_DOT = "assistant-dot";
 const MODULE_INSTA_NOTE = "insta-note";
 const MODULE_TRANSCRIBE = "transcribe";
+const MODULE_HOMEPAGE = "homepage";
 
 type ModuleId =
     | typeof MODULE_SLASH
@@ -83,7 +90,8 @@ type ModuleId =
     | typeof MODULE_AUTO_FOLDERNOTE_N_RENAME
     | typeof MODULE_ASSISTANT_DOT
     | typeof MODULE_INSTA_NOTE
-    | typeof MODULE_TRANSCRIBE;
+    | typeof MODULE_TRANSCRIBE
+    | typeof MODULE_HOMEPAGE;
 
 interface ModuleTabSpec {
     id: ModuleId;
@@ -102,6 +110,7 @@ const MODULE_TABS: ModuleTabSpec[] = [
     { id: MODULE_ASSISTANT_DOT, label: "Assistant dot", isEnabled: (s) => s.assistantDot.enabled },
     { id: MODULE_INSTA_NOTE, label: "Insta note", isEnabled: (s) => s.instaNote.enabled },
     { id: MODULE_TRANSCRIBE, label: "Transcribe", isEnabled: (s) => s.transcribe.enabled },
+    { id: MODULE_HOMEPAGE, label: "Homepage", isEnabled: (s) => s.homepage.enabled },
 ];
 
 export interface MyPluginSettings {
@@ -115,6 +124,7 @@ export interface MyPluginSettings {
     assistantDot: AssistantDotSettings;
     instaNote: InstaNoteSettings;
     transcribe: TranscribeSettings;
+    homepage: HomepageSettings;
 }
 
 export const DEFAULT_SETTINGS: MyPluginSettings = {
@@ -128,6 +138,7 @@ export const DEFAULT_SETTINGS: MyPluginSettings = {
     assistantDot: DEFAULT_ASSISTANT_DOT_SETTINGS,
     instaNote: DEFAULT_INSTA_NOTE_SETTINGS,
     transcribe: DEFAULT_TRANSCRIBE_SETTINGS,
+    homepage: DEFAULT_HOMEPAGE_SETTINGS,
 };
 
 interface UnifiedBackupPayload {
@@ -158,6 +169,7 @@ export class WopSettingTab extends PluginSettingTab {
     private readonly assistantDotRenderer: AssistantDotSettingsRenderer;
     private readonly instaNoteRenderer: InstaNoteSettingsRenderer;
     private readonly transcribeRenderer: TranscribeSettingsRenderer;
+    private readonly homepageRenderer: HomepageSettingsRenderer;
 
     constructor(app: App, plugin: MyPlugin) {
         super(app, plugin);
@@ -172,6 +184,7 @@ export class WopSettingTab extends PluginSettingTab {
         this.assistantDotRenderer = new AssistantDotSettingsRenderer(plugin);
         this.instaNoteRenderer = new InstaNoteSettingsRenderer(plugin);
         this.transcribeRenderer = new TranscribeSettingsRenderer(plugin);
+        this.homepageRenderer = new HomepageSettingsRenderer(plugin);
     }
 
     display(): void {
@@ -237,6 +250,8 @@ export class WopSettingTab extends PluginSettingTab {
             this.instaNoteRenderer.render(modulePanelEl);
         } else if (this.activeModuleId === MODULE_TRANSCRIBE) {
             this.transcribeRenderer.render(modulePanelEl, () => this.display());
+        } else if (this.activeModuleId === MODULE_HOMEPAGE) {
+            this.homepageRenderer.render(modulePanelEl, () => this.display());
         }
     }
 
@@ -313,11 +328,16 @@ export class WopSettingTab extends PluginSettingTab {
                         transcribe: source.transcribe
                             ? normalizeTranscribeSettings(source.transcribe)
                             : current.transcribe,
+                        homepage: source.homepage
+                            ? normalizeHomepageSettings(source.homepage)
+                            : current.homepage,
                     };
 
                     await this.plugin.saveSettings();
                     this.plugin.fileTreeColoring?.refresh();
                     this.plugin.assistantDot?.applySettings();
+                    this.plugin.homepage?.applySettings();
+                    this.plugin.autoFolderRename?.refreshExplorerDecorations();
                     this.display();
                     new Notice("Imported WOP settings successfully.");
                 } catch {
