@@ -4,12 +4,14 @@ import {
     TFile,
     TFolder,
     Vault,
+    moment,
     normalizePath,
 } from "obsidian";
 
+import { safeNoteTitle } from "../../utils/vaultPaths";
 import type MyPlugin from "../../main";
 
-const IMAGE_EXTENSIONS = [
+const IMAGE_EXTENSIONS = new Set([
     "png",
     "jpg",
     "jpeg",
@@ -18,441 +20,255 @@ const IMAGE_EXTENSIONS = [
     "bmp",
     "svg",
     "avif",
-];
+]);
+
+type AttachmentPathFn = (this: Vault, ...args: unknown[]) => Promise<string>;
+
+interface VaultPrototypeWithAttachmentPath {
+    getAvailablePathForAttachments?: AttachmentPathFn;
+}
 
 export class AutoNoteFolderNRenameModule {
-    private lastNotePath: string | null =
-        null;
-    private processing =
-        new Set<string>();
-    private renameQueue =
-        Promise.resolve();
-    constructor(
-        private plugin: MyPlugin,
-    ) {
-    }
+    private destroyed = false;
+    private patchedAttachmentPath?: AttachmentPathFn;
+    private lastNotePath: string | null = null;
+    private readonly processing = new Set<string>();
+    private renameQueue: Promise<void> = Promise.resolve();
+    private originalAttachmentPath?: AttachmentPathFn;
 
-    register() {
+    constructor(private readonly plugin: MyPlugin) {}
+
+    register(): void {
         this.patchAttachmentPath();
 
         this.plugin.registerEvent(
-            this.plugin.app.vault.on(
-                "create",
-                async (file) => {
-                    await this.handleFileCreated(
-                        file,
-                    );
-                },
-            ),
+            this.plugin.app.vault.on("create", (file) => {
+                void this.handleFileCreated(file);
+            }),
         );
     }
 
-    destroy() {
-        if (
-            this.originalAttachmentPath
-        ) {
-            (
-                Vault.prototype as any
-            ).getAvailablePathForAttachments =
-                this.originalAttachmentPath;
+    destroy(): void {
+        this.destroyed = true;
+        const vault = this.plugin.app.vault as unknown as VaultPrototypeWithAttachmentPath;
+        if (vault.getAvailablePathForAttachments === this.patchedAttachmentPath) {
+            vault.getAvailablePathForAttachments = this.originalAttachmentPath;
         }
+        this.processing.clear();
     }
 
-    updateEnabledState() { }
+    updateEnabledState(): void {
+        // State is read dynamically from settings inside hooks.
+    }
 
-
-    private originalAttachmentPath?: Function;
-
-    private patchAttachmentPath() {
+    private patchAttachmentPath(): void {
         const self = this;
+        const vaultProto = this.plugin.app.vault as unknown as VaultPrototypeWithAttachmentPath;
+        if (!vaultProto.getAvailablePathForAttachments) {
+            return;
+        }
 
-        const vaultProto =
-            Vault.prototype as any;
+        this.originalAttachmentPath = vaultProto.getAvailablePathForAttachments;
 
-        this.originalAttachmentPath =
-            vaultProto.getAvailablePathForAttachments;
+        const original = this.originalAttachmentPath;
+        this.patchedAttachmentPath = async function (...args: unknown[]): Promise<string> {
+            const settings = self.plugin.settings.autoFolderNoteAndRename;
 
-        vaultProto.getAvailablePathForAttachments =
-            async function (
-                ...args: any[]
-            ) {
-                const settings =
-                    self.plugin.settings
-                        .autoFolderNoteAndRename;
+            if (!self.destroyed && settings.enabled) {
+                const note = self.plugin.app.workspace.getActiveFile();
 
-                if (settings.enabled) {
-                    const note =
-                        self.plugin.app.workspace.getActiveFile();
-
-                    if (
-                        note &&
-                        note.extension === "md"
-                    ) {
-                        try {
-                            const moved =
-                                await self.ensureFolderNote(
-                                    note,
-                                );
-
-                            await self.ensureAttachmentsFolder(
-                                moved,
-                            );
-
-                            self.lastNotePath =
-                                moved.path;
-                        } catch (err) {
-                            console.error(
-                                "[AutoNoteFolderNRename]",
-                                err,
-                            );
-                        }
+                if (note && note.extension === "md") {
+                    try {
+                        const moved = await self.ensureFolderNote(note);
+                        await self.ensureAttachmentsFolder(moved);
+                        self.lastNotePath = moved.path;
+                    } catch (err) {
+                        console.error("[AutoNoteFolderNRename]", err);
                     }
                 }
-
-                return self.originalAttachmentPath!.apply(
-                    this,
-                    args,
-                );
-            };
-    }
-    private async handleFileCreated(
-        file: TAbstractFile,
-    ) {
-        const settings =
-            this.plugin.settings
-                .autoFolderNoteAndRename;
-
-        if (!settings.enabled) {
-            return;
-        }
-
-        if (
-            !(file instanceof TFile)
-        ) {
-            return;
-        }
-
-        if (
-            !IMAGE_EXTENSIONS.includes(
-                file.extension.toLowerCase(),
-            )
-        ) {
-            return;
-        }
-
-        const age =
-            Date.now() -
-            file.stat.ctime;
-
-        // Ignore old files during vault startup
-        if (age > 5000) {
-            return;
-        }
-
-        // Prevent duplicate processing
-        if (
-            this.processing.has(
-                file.path,
-            )
-        ) {
-            return;
-        }
-
-        this.processing.add(
-            file.path,
-        );
-
-        try {
-            const note =
-                this.getTargetNote();
-
-            if (!note) {
-                return;
             }
 
-            this.renameQueue =
-                this.renameQueue.then(
-                    async () => {
-                        await this.renameImage(
-                            file,
-                            note,
-                        );
-                    },
-                );
-        } catch (err) {
-            console.error(
-                "[AutoNoteFolderNRename]",
-                err,
-            );
-        } finally {
-            this.processing.delete(
-                file.path,
-            );
-        }
+            return original.apply(this, args);
+        };
+        vaultProto.getAvailablePathForAttachments = this.patchedAttachmentPath;
     }
 
-    private getTargetNote():
-        | TFile
-        | null {
-        if (
-            this.lastNotePath
-        ) {
-            const file =
-                this.plugin.app.vault.getAbstractFileByPath(
-                    this.lastNotePath,
-                );
+    private async handleFileCreated(file: TAbstractFile): Promise<void> {
+        const settings = this.plugin.settings.autoFolderNoteAndRename;
+        if (this.destroyed || !settings.enabled || !(file instanceof TFile)) {
+            return;
+        }
 
-            if (
-                file instanceof
-                TFile
-            ) {
+        if (!IMAGE_EXTENSIONS.has(file.extension.toLowerCase())) {
+            return;
+        }
+
+        // Ignore pre-existing files enumerated during vault startup.
+        if (Date.now() - file.stat.ctime > 5000) {
+            return;
+        }
+
+        if (this.processing.has(file.path)) {
+            return;
+        }
+
+        const note = this.getTargetNote();
+        if (!note) {
+            return;
+        }
+
+        const trackedPath = file.path;
+        this.processing.add(trackedPath);
+
+        this.renameQueue = this.renameQueue
+            .then(async () => {
+                if (this.destroyed || !this.plugin.settings.autoFolderNoteAndRename.enabled) return;
+                await this.renameImage(file, note);
+            })
+            .catch((err) => {
+                console.error("[AutoNoteFolderNRename]", err);
+            })
+            .finally(() => {
+                this.processing.delete(trackedPath);
+            });
+    }
+
+    private getTargetNote(): TFile | null {
+        const current = this.plugin.app.workspace.getActiveFile();
+        if (current instanceof TFile && current.extension === "md") return current;
+        if (this.lastNotePath) {
+            const file = this.plugin.app.vault.getAbstractFileByPath(this.lastNotePath);
+            if (file instanceof TFile) {
                 return file;
             }
         }
 
-        const active =
-            this.plugin.app.workspace.getActiveFile();
-
-        return active instanceof
-            TFile
-            ? active
-            : null;
+        const active = this.plugin.app.workspace.getActiveFile();
+        return active instanceof TFile ? active : null;
     }
 
-    private async renameImage(
-        image: TFile,
-        note: TFile,
-    ) {
-        const attachmentFolderPath =
-            normalizePath(
-                `${note.parent?.path}/Attachments`,
-            );
+    private getAttachmentsFolderPath(note: TFile): string {
+        const parent = note.parent;
+        if (!parent || parent.isRoot() || !parent.path) {
+            return "Attachments";
+        }
+        return normalizePath(`${parent.path}/Attachments`);
+    }
 
-        let attachmentFolder =
-            this.plugin.app.vault.getAbstractFileByPath(
-                attachmentFolderPath,
-            );
+    private async renameImage(image: TFile, note: TFile): Promise<void> {
+        const attachmentFolderPath = this.getAttachmentsFolderPath(note);
+        let attachmentFolder = this.plugin.app.vault.getAbstractFileByPath(attachmentFolderPath);
 
-        if (
-            !attachmentFolder
-        ) {
-            await this.plugin.app.vault.createFolder(
-                attachmentFolderPath,
-            );
-
-            attachmentFolder =
-                this.plugin.app.vault.getAbstractFileByPath(
-                    attachmentFolderPath,
-                );
+        if (!attachmentFolder) {
+            await this.plugin.app.vault.createFolder(attachmentFolderPath);
+            attachmentFolder = this.plugin.app.vault.getAbstractFileByPath(attachmentFolderPath);
         }
 
-        if (
-            !(attachmentFolder instanceof
-                TFolder)
-        ) {
+        if (!(attachmentFolder instanceof TFolder)) {
             return;
         }
 
-        const newFilename =
-            await this.generateImageName(
-                attachmentFolder,
-                note,
-                image.extension,
-            );
+        const newFilename = this.generateImageName(attachmentFolder, note, image.extension);
+        const targetPath = normalizePath(`${attachmentFolder.path}/${newFilename}`);
 
-        const oldLink =
-            this.plugin.app.fileManager.generateMarkdownLink(
-                image,
-                note.path,
-            );
-
-        const targetPath =
-            normalizePath(
-                `${attachmentFolder.path}/${newFilename}`,
-            );
-
-        await this.plugin.app.fileManager.renameFile(
-            image,
-            targetPath,
-        );
-
-        const renamed =
-            this.plugin.app.vault.getAbstractFileByPath(
-                targetPath,
-            );
-
-        if (
-            !(renamed instanceof
-                TFile)
-        ) {
+        if (image.path === targetPath) {
             return;
         }
 
-        const newLink =
-            this.plugin.app.fileManager.generateMarkdownLink(
-                renamed,
-                note.path,
-            );
+        const oldLink = this.plugin.app.fileManager.generateMarkdownLink(image, note.path);
+        await this.plugin.app.fileManager.renameFile(image, targetPath);
 
-        const editor =
-            this.getActiveEditor();
+        const renamed = this.plugin.app.vault.getAbstractFileByPath(targetPath);
+        if (!(renamed instanceof TFile)) {
+            return;
+        }
 
+        const newLink = this.plugin.app.fileManager.generateMarkdownLink(renamed, note.path);
+        if (oldLink === newLink) {
+            return;
+        }
+
+        const editor = this.plugin.app.workspace.getActiveFile() === note ? this.getActiveEditor() : undefined;
         if (!editor) {
             return;
         }
 
-        const content =
-            editor.getValue();
+        const content = editor.getValue();
+        const matchIndex = content.indexOf(oldLink);
+        if (matchIndex < 0) {
+            return;
+        }
 
-        editor.setValue(
-            content.replace(
-                oldLink,
-                newLink,
-            ),
-        );
+        const from = editor.offsetToPos(matchIndex);
+        const to = editor.offsetToPos(matchIndex + oldLink.length);
+        editor.replaceRange(newLink, from, to);
     }
 
-    private async ensureFolderNote(
-        note: TFile,
-    ): Promise<TFile> {
-        if (
-            note.parent?.name ===
-            note.basename
-        ) {
+    private async ensureFolderNote(note: TFile): Promise<TFile> {
+        if (note.parent?.name === note.basename) {
             return note;
         }
 
-        const parentPath =
-            note.parent?.path ??
-            "";
+        const parentPath = note.parent && !note.parent.isRoot() ? note.parent.path : "";
+        const folderPath = parentPath ? normalizePath(`${parentPath}/${note.basename}`) : normalizePath(note.basename);
 
-        const folderPath =
-            parentPath
-                ? normalizePath(
-                    `${parentPath}/${note.basename}`,
-                )
-                : note.basename;
-
-        let folder =
-            this.plugin.app.vault.getAbstractFileByPath(
-                folderPath,
-            );
-
-        if (!folder) {
-            await this.plugin.app.vault.createFolder(
-                folderPath,
-            );
-
-            folder =
-                this.plugin.app.vault.getAbstractFileByPath(
-                    folderPath,
-                );
+        if (!this.plugin.app.vault.getAbstractFileByPath(folderPath)) {
+            await this.plugin.app.vault.createFolder(folderPath);
         }
 
-        const newPath =
-            normalizePath(
-                `${folderPath}/${note.name}`,
-            );
-
-        if (
-            note.path ===
-            newPath
-        ) {
+        const newPath = normalizePath(`${folderPath}/${note.name}`);
+        if (note.path === newPath) {
             return note;
         }
 
-        await this.plugin.app.fileManager.renameFile(
-            note,
-            newPath,
-        );
-
-        const moved =
-            this.plugin.app.vault.getAbstractFileByPath(
-                newPath,
-            );
-
-        if (
-            !(moved instanceof
-                TFile)
-        ) {
-            throw new Error(
-                "Failed to create folder note",
-            );
+        await this.plugin.app.fileManager.renameFile(note, newPath);
+        const moved = this.plugin.app.vault.getAbstractFileByPath(newPath);
+        if (!(moved instanceof TFile)) {
+            throw new Error("Failed to create folder note");
         }
 
         return moved;
     }
 
-    private async ensureAttachmentsFolder(
-        note: TFile,
-    ) {
-        const folder =
-            normalizePath(
-                `${note.parent?.path}/Attachments`,
-            );
-
-        if (
-            !this.plugin.app.vault.getAbstractFileByPath(
-                folder,
-            )
-        ) {
-            await this.plugin.app.vault.createFolder(
-                folder,
-            );
+    private async ensureAttachmentsFolder(note: TFile): Promise<void> {
+        const folder = this.getAttachmentsFolderPath(note);
+        if (!this.plugin.app.vault.getAbstractFileByPath(folder)) {
+            await this.plugin.app.vault.createFolder(folder);
         }
     }
 
-    private async generateImageName(
-        folder: TFolder,
-        note: TFile,
-        ext: string,
-    ): Promise<string> {
+    private generateImageName(folder: TFolder, note: TFile, ext: string): string {
         const format =
-            this.plugin.settings
-                .autoFolderNoteAndRename
-                .imageNameFormat ||
-            "{noteName}_{counter}";
+            this.plugin.settings.autoFolderNoteAndRename.imageNameFormat.trim() || "{noteName}_{counter}";
+        const hasCounter = format.includes("{counter}");
+        const now = moment();
+        const dateStr = now.format("YYYY-MM-DD");
+        const timeStr = now.format("HH-mm-ss");
 
-        let counter = 1;
+        for (let counter = 1; counter <= 9999; counter++) {
+            const rawStem = format
+                .replace(/\{noteName\}/g, note.basename)
+                .replace(/\{counter\}/g, String(counter))
+                .replace(/\{date\}/g, dateStr)
+                .replace(/\{time\}/g, timeStr)
+                .replace(/[\\/:*?"<>|]+/g, "-")
+                .trim();
 
-        while (true) {
-            const stem =
-                format
-                    .replace(
-                        /\{noteName\}/g,
-                        note.basename,
-                    )
-                    .replace(
-                        /\{counter\}/g,
-                        String(counter),
-                    );
+            const safeStem = safeNoteTitle(rawStem, note.basename);
+            const stem = hasCounter || counter === 1 ? safeStem : `${safeStem}_${counter}`;
+            const candidate = `${stem || note.basename}.${ext}`;
+            const fullPath = normalizePath(`${folder.path}/${candidate}`);
 
-            const candidate =
-                `${stem}.${ext}`;
-
-            const fullPath =
-                normalizePath(
-                    `${folder.path}/${candidate}`,
-                );
-
-            if (
-                !this.plugin.app.vault.getAbstractFileByPath(
-                    fullPath,
-                )
-            ) {
+            if (!this.plugin.app.vault.getAbstractFileByPath(fullPath)) {
                 return candidate;
             }
-
-            counter++;
         }
+
+        return `${note.basename}_${Date.now()}.${ext}`;
     }
 
     private getActiveEditor() {
-        const view =
-            this.plugin.app.workspace.getActiveViewOfType(
-                MarkdownView,
-            );
-
+        const view = this.plugin.app.workspace.getActiveViewOfType(MarkdownView);
         return view?.editor;
     }
 }

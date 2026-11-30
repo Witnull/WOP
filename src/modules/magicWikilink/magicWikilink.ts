@@ -1,16 +1,22 @@
 import {
     App,
+    SearchResult,
+    prepareFuzzySearch,
+    renderMatches,
     Editor,
     EditorPosition,
     EditorSuggest,
     EditorSuggestTriggerInfo,
     Menu,
+    MarkdownView,
     Notice,
     TFile,
     TFolder,
     normalizePath,
 } from "obsidian";
 import type { MagicWikilinkSettings } from "./settings";
+import { isInsideCode, isInsideLink } from "../../utils/editorContext";
+import { ensureVaultFolder, safeNoteTitle } from "../../utils/vaultPaths";
 
 interface MagicWikilinkPluginApi {
     app: App;
@@ -22,30 +28,13 @@ interface MagicWikilinkPluginApi {
 }
 
 interface WikilinkSuggestionItem {
+    match: SearchResult;
     title: string;
     path: string;
 }
 
-function isFenceLine(line: string): boolean {
-    const trimmed = line.trim();
-    return trimmed.startsWith("```") || trimmed.startsWith("~~~");
-}
-
-function isInsideFencedCodeBlock(editor: Editor, lineNumber: number): boolean {
-    let inFence = false;
-    for (let line = 0; line <= lineNumber; line += 1) {
-        if (isFenceLine(editor.getLine(line))) {
-            inFence = !inFence;
-        }
-    }
-    return inFence;
-}
-
 function sanitizeNoteTitle(input: string): string {
-    return input
-        .replace(/[\\/:*?"<>|]/g, " ")
-        .replace(/\s+/g, " ")
-        .trim();
+    return safeNoteTitle(input, "");
 }
 
 class MagicWikilinkSuggest extends EditorSuggest<WikilinkSuggestionItem> {
@@ -61,12 +50,13 @@ class MagicWikilinkSuggest extends EditorSuggest<WikilinkSuggestionItem> {
         if (!settings.enabled) {
             return null;
         }
-        if (isInsideFencedCodeBlock(editor, cursor.line)) {
+        if (isInsideCode(editor, cursor)) {
             return null;
         }
 
         const line = editor.getLine(cursor.line);
         const typed = line.substring(0, cursor.ch);
+        if (isInsideLink(typed)) return null;
         const tokenStart = typed.search(/[^\s]+$/);
         if (tokenStart < 0) {
             return null;
@@ -89,24 +79,33 @@ class MagicWikilinkSuggest extends EditorSuggest<WikilinkSuggestionItem> {
 
     getSuggestions(context: EditorSuggestTriggerInfo): WikilinkSuggestionItem[] {
         const settings = this.plugin.settings.magicWikilink;
-        const query = context.query.trim().toLowerCase();
+        const query = context.query.trim();
         if (!query) {
             return [];
         }
 
-        return this.plugin.app.vault
-            .getMarkdownFiles()
-            .map((file) => ({ title: file.basename, path: file.path }))
-            .filter((item) => item.title.toLowerCase().includes(query))
-            .sort((a, b) => a.title.localeCompare(b.title))
-            .slice(0, settings.maxSuggestions);
+        // Reuse Obsidian's built-in fuzzy search engine.
+        const fuzzy = prepareFuzzySearch(query);
+        const matches: WikilinkSuggestionItem[] = [];
+
+        for (const file of this.plugin.app.vault.getMarkdownFiles()) {
+            const match = fuzzy(file.basename);
+            if (match) {
+                matches.push({ title: file.basename, path: file.path, match });
+            }
+        }
+
+        matches.sort((a, b) => b.match.score - a.match.score || a.title.localeCompare(b.title));
+        return matches.slice(0, settings.maxSuggestions);
     }
 
     renderSuggestion(item: WikilinkSuggestionItem, el: HTMLElement): void {
-        const titleEl = el.createEl("div", { text: item.title });
-        titleEl.addClass("suggestion-title");
-        const descEl = el.createEl("div", { text: item.path });
-        descEl.addClass("suggestion-description", "wop-suggest-alias");
+        const titleEl = el.createEl("div", { cls: "suggestion-title" });
+        renderMatches(titleEl, item.title, item.match.matches);
+        el.createEl("div", {
+            text: item.path,
+            cls: "suggestion-description wop-suggest-alias",
+        });
     }
 
     selectSuggestion(item: WikilinkSuggestionItem): void {
@@ -116,15 +115,18 @@ class MagicWikilinkSuggest extends EditorSuggest<WikilinkSuggestionItem> {
         }
 
         const editor = context.editor;
-        const from = { line: editor.getCursor().line, ch: context.start.ch };
-        const to = { line: editor.getCursor().line, ch: context.end.ch };
-        editor.replaceRange(`[[${item.title}]]`, from, to);
+        const file = this.plugin.app.vault.getAbstractFileByPath(item.path);
+        if (!(file instanceof TFile)) return;
+        const source = context.file?.path ?? "";
+        const target = this.plugin.app.metadataCache.fileToLinktext(file, source, true);
+        editor.replaceRange(`[[${target}]]`, context.start, context.end);
     }
 }
 
 export class MagicWikilinkModule {
     private plugin: MagicWikilinkPluginApi;
     private applyingAutoReplace = false;
+    private readonly previousText = new WeakMap<Editor, string>();
 
     constructor(plugin: MagicWikilinkPluginApi) {
         this.plugin = plugin;
@@ -134,13 +136,53 @@ export class MagicWikilinkModule {
         this.plugin.registerEditorSuggest(new MagicWikilinkSuggest(this.plugin));
 
         this.plugin.registerEvent(
-            this.plugin.app.workspace.on("editor-menu", (menu: Menu, editor: Editor) => {
-                this.onEditorMenu(menu, editor);
+            this.plugin.app.workspace.on("editor-menu", (menu: Menu, editor: Editor, view) => {
+                this.onEditorMenu(menu, editor, view instanceof MarkdownView ? view.file : null);
             }),
         );
+        this.plugin.registerEvent(this.plugin.app.workspace.on("editor-change", (editor, info) => {
+            this.onEditorChange(editor, info.file);
+        }));
     }
 
-    private onEditorMenu(menu: Menu, editor: Editor): void {
+    private onEditorChange(editor: Editor, source: TFile | null): void {
+        const current = editor.getValue();
+        const previous = this.previousText.get(editor);
+        this.previousText.set(editor, current);
+        const cfg = this.plugin.settings.magicWikilink;
+        if (this.applyingAutoReplace || !cfg.enabled || !cfg.autoConvertOnBoundary || previous === undefined) return;
+        const cursor = editor.getCursor();
+        const offset = editor.posToOffset(cursor);
+        const boundary = current[offset - 1] ?? "";
+        // Only a single newly inserted boundary qualifies; edits, paste and deletion do not.
+        if (!/[\s.,;:!?)]/.test(boundary) || current.length !== previous.length + 1
+            || current.slice(0, offset - 1) + current.slice(offset) !== previous) return;
+        const end = editor.offsetToPos(offset - 1);
+        if (isInsideCode(editor, end)) return;
+        const prefix = editor.getLine(end.line).slice(0, end.ch);
+        if (isInsideLink(prefix) || /[`\[\]<>]/.test(prefix.slice(prefix.lastIndexOf(" ") + 1))) return;
+        const matches = this.plugin.app.vault.getMarkdownFiles().filter((file) => {
+            const start = prefix.length - file.basename.length;
+            return file !== source && file.basename.length >= cfg.minCharsForSuggest && start >= 0
+                && prefix.slice(start).toLowerCase() === file.basename.toLowerCase()
+                && (start === 0 || /\s/.test(prefix[start - 1]!));
+        }).sort((a, b) => b.basename.length - a.basename.length);
+        const file = matches[0];
+        // Duplicate titles are ambiguous; let the user choose from suggestions.
+        if (!file || matches.some((other) => other !== file && other.basename.toLowerCase() === file.basename.toLowerCase())) return;
+        const target = this.plugin.app.metadataCache.fileToLinktext(file, source?.path ?? "", true);
+        const from = { line: end.line, ch: end.ch - file.basename.length };
+        this.applyingAutoReplace = true;
+        try {
+            editor.replaceRange(`[[${target}]]`, from, end);
+            editor.setCursor(editor.offsetToPos(offset + target.length + 4 - file.basename.length));
+        } finally {
+            this.previousText.set(editor, editor.getValue());
+            this.applyingAutoReplace = false;
+        }
+    }
+
+    private onEditorMenu(menu: Menu, editor: Editor, source: TFile | null): void {
         const settings = this.plugin.settings.magicWikilink;
         if (!settings.enabled || !settings.enableSelectionCreateLink) {
             return;
@@ -156,12 +198,18 @@ export class MagicWikilinkModule {
                 .setTitle("Magic Wikilink: Create note from selection")
                 .setIcon("file-plus")
                 .onClick(() => {
-                    void this.createNoteAndReplaceSelection(editor, selected);
+                    void this.createNoteAndReplaceSelection(editor, selected, source).catch((error: unknown) => {
+                        new Notice(`Could not create note: ${error instanceof Error ? error.message : String(error)}`);
+                    });
                 });
         });
     }
 
-    private async createNoteAndReplaceSelection(editor: Editor, selectedText: string): Promise<void> {
+    private async createNoteAndReplaceSelection(editor: Editor, selectedText: string, source: TFile | null): Promise<void> {
+        if (editor.getSelection().trim() !== selectedText) return;
+        const from = editor.getCursor("from");
+        const to = editor.getCursor("to");
+        const snapshot = editor.getValue();
         const title = sanitizeNoteTitle(selectedText);
         if (!title) {
             new Notice("Selection cannot be converted to a note title.");
@@ -169,12 +217,17 @@ export class MagicWikilinkModule {
         }
 
         const existing = this.findNoteByTitle(title);
-        const noteFile = existing ?? (await this.createNoteFromTitle(title));
+        const noteFile = existing ?? (await this.createNoteFromTitle(title, source));
         if (!noteFile) {
             return;
         }
 
-        editor.replaceSelection(`[[${noteFile.basename}]]`);
+        if (editor.getValue() !== snapshot) {
+            new Notice("Note created. The selection changed, so no text was replaced.");
+            return;
+        }
+        const target = this.plugin.app.metadataCache.fileToLinktext(noteFile, source?.path ?? "", true);
+        editor.replaceRange(`[[${target}]]`, from, to);
     }
 
     private findNoteByTitle(title: string): TFile | null {
@@ -185,9 +238,8 @@ export class MagicWikilinkModule {
         return exact ?? null;
     }
 
-    private async createNoteFromTitle(title: string): Promise<TFile | null> {
-        const folder = this.resolveTargetFolderFromSourceNote();
-        await this.ensureFolderExists(folder);
+    private async createNoteFromTitle(title: string, source: TFile | null): Promise<TFile | null> {
+        const folder = await ensureVaultFolder(this.plugin.app.vault, this.resolveTargetFolderFromSourceNote(source));
 
         const path = folder ? normalizePath(`${folder}/${title}.md`) : normalizePath(`${title}.md`);
         const already = this.plugin.app.vault.getAbstractFileByPath(path);
@@ -199,8 +251,7 @@ export class MagicWikilinkModule {
         return this.plugin.app.vault.create(path, content);
     }
 
-    private resolveTargetFolderFromSourceNote(): string {
-        const active = this.plugin.app.workspace.getActiveFile();
+    private resolveTargetFolderFromSourceNote(active: TFile | null): string {
         if (active && active.extension.toLowerCase() === "md") {
             const parent = active.parent;
             const parentName = parent?.name?.toLowerCase() ?? "";
@@ -208,8 +259,7 @@ export class MagicWikilinkModule {
             const isFolderNote = parentName.length > 0 && parentName === noteName;
 
             if (isFolderNote) {
-                const grandParentPath = this.toFolderPath(parent?.parent ?? null);
-                return grandParentPath;
+                return this.toFolderPath(parent?.parent ?? null);
             }
 
             return this.toFolderPath(parent ?? null);
@@ -231,23 +281,4 @@ export class MagicWikilinkModule {
         return normalizePath(folder.path).replace(/^\/+|\/+$/g, "");
     }
 
-    private async ensureFolderExists(folderPath: string): Promise<void> {
-        if (!folderPath) {
-            return;
-        }
-
-        const segments = folderPath.split("/").filter(Boolean);
-        let current = "";
-        for (const segment of segments) {
-            current = current ? `${current}/${segment}` : segment;
-            const existing = this.plugin.app.vault.getAbstractFileByPath(current);
-            if (!existing) {
-                await this.plugin.app.vault.createFolder(current);
-            }
-            if (existing && !(existing instanceof TFolder)) {
-                new Notice(`Cannot create folder '${folderPath}' because '${current}' is a file.`);
-                return;
-            }
-        }
-    }
 }

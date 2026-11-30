@@ -1,4 +1,6 @@
-import { App, Editor, EditorPosition, EditorSuggest, EditorSuggestTriggerInfo, TFile, normalizePath } from "obsidian";
+import { App, Editor, EditorPosition, EditorSuggest, EditorSuggestTriggerInfo, Notice, TFile } from "obsidian";
+import { isInsideCode } from "../../utils/editorContext";
+import { vaultFolder } from "../../utils/vaultPaths";
 import type { TemplateCommandSettings } from "./settings";
 
 interface TemplatePluginApi {
@@ -7,7 +9,7 @@ interface TemplatePluginApi {
         templateCommand: TemplateCommandSettings;
     };
     registerEditorSuggest(
-        suggest: EditorSuggest<any>,
+        suggest: EditorSuggest<TemplateSuggestionItem>,
     ): void;
 
 }
@@ -49,11 +51,12 @@ export class TemplateCommandSuggest extends EditorSuggest<TemplateSuggestionItem
 
 
     onTrigger(cursor: EditorPosition, editor: Editor, _view: unknown): EditorSuggestTriggerInfo | null {
-        if (!this.plugin.settings.templateCommand.enabled) {
+        if (!this.plugin.settings.templateCommand.enabled || isInsideCode(editor, cursor)) {
             return null;
         }
 
         const trigger = this.plugin.settings.templateCommand.trigger;
+        if (!trigger) return null;
         const line = editor.getLine(cursor.line);
         const typed = line.substring(0, cursor.ch);
         const tokenStart = typed.search(/[^\s]+$/);
@@ -73,12 +76,14 @@ export class TemplateCommandSuggest extends EditorSuggest<TemplateSuggestionItem
         };
     }
 
-    async getSuggestions(context: EditorSuggestTriggerInfo): Promise<TemplateSuggestionItem[]> {
+    getSuggestions(context: EditorSuggestTriggerInfo): TemplateSuggestionItem[] {
         const query = context.query.trim().toLowerCase();
-        const folderPrefix = this.plugin.settings.templateCommand.templateFolder;
+        let folderPrefix: string;
+        try { folderPrefix = vaultFolder(this.plugin.settings.templateCommand.templateFolder); }
+        catch { return []; }
         const files = this.plugin.app.vault
-            .getFiles()
-            .filter((file) => file.path.startsWith(folderPrefix));
+            .getMarkdownFiles()
+            .filter((file) => !folderPrefix || file.path.startsWith(`${folderPrefix}/`));
 
         const items = files
             .map((file) => ({
@@ -97,28 +102,33 @@ export class TemplateCommandSuggest extends EditorSuggest<TemplateSuggestionItem
     }
 
     renderSuggestion(item: TemplateSuggestionItem, el: HTMLElement): void {
-        const titleEl = el.createEl("div", { text: item.title });
-        titleEl.addClass("suggestion-title");
-        const descEl = el.createEl("div", { text: item.description });
-        descEl.addClass("suggestion-description", "wop-suggest-alias");
+        el.createEl("div", { text: item.title, cls: "suggestion-title" });
+        el.createEl("div", {
+            text: item.description,
+            cls: "suggestion-description wop-suggest-alias",
+        });
     }
 
     selectSuggestion(item: TemplateSuggestionItem): void {
         const context = this.context;
-        if (!context || !context.editor) {
+        if (!context?.editor) {
             return;
         }
 
-        void this.insertTemplate(context.editor, context, item.file);
+        void this.insertTemplate(context.editor, context, item.file).catch(() => {
+            new Notice("Could not read the template. The editor was left unchanged.");
+        });
     }
 
     private async insertTemplate(editor: Editor, context: EditorSuggestTriggerInfo, file: TFile): Promise<void> {
         const from = { line: context.start.line, ch: context.start.ch };
         const to = { line: context.end.line, ch: context.end.ch };
-        editor.replaceRange("", from, to);
-        editor.setCursor(from);
-
+        const snapshot = editor.getValue();
         const content = await this.plugin.app.vault.cachedRead(file);
-        editor.replaceRange(content, from, from);
+        if (editor.getValue() !== snapshot) {
+            new Notice("The editor changed while loading the template. Select it again to insert.");
+            return;
+        }
+        editor.replaceRange(content, from, to);
     }
 }

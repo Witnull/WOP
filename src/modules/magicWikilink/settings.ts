@@ -48,7 +48,7 @@ export function normalizeMagicWikilinkSettings(
 }
 
 export class MagicWikilinkSettingsRenderer {
-    private plugin: MagicWikilinkSettingsPluginApi;
+    private readonly plugin: MagicWikilinkSettingsPluginApi;
 
     constructor(plugin: MagicWikilinkSettingsPluginApi) {
         this.plugin = plugin;
@@ -57,7 +57,7 @@ export class MagicWikilinkSettingsRenderer {
     render(containerEl: HTMLElement): void {
         new Setting(containerEl)
             .setName("Enable magic wikilink")
-            .setDesc("Turn wikilink autocomplete and auto-convert on or off.")
+            .setDesc("Turn wikilink autocomplete on or off.")
             .addToggle((toggle) =>
                 toggle.setValue(this.plugin.settings.magicWikilink.enabled).onChange(async (value) => {
                     this.plugin.settings.magicWikilink.enabled = value;
@@ -66,51 +66,51 @@ export class MagicWikilinkSettingsRenderer {
             );
 
         new Setting(containerEl)
-            .setName("Auto convert on boundary")
-            .setDesc("When you finish a keyword with space or punctuation, convert it into a wikilink if a note title matches.")
-            .addToggle((toggle) =>
-                toggle.setValue(this.plugin.settings.magicWikilink.autoConvertOnBoundary).onChange(async (value) => {
-                    this.plugin.settings.magicWikilink.autoConvertOnBoundary = value;
-                    await this.plugin.saveSettings();
-                }),
-            );
-
-        new Setting(containerEl)
             .setName("Minimum chars for suggestions")
-            .setDesc("How many characters are needed before suggestion popup appears.")
+            .setDesc("How many characters are needed before the suggestion popup appears (1–12).")
             .addText((text) => {
                 text.inputEl.addClass("wop-responsive-input");
-                return text
-                    .setPlaceholder("2")
+                text.setPlaceholder("2")
                     .setValue(String(this.plugin.settings.magicWikilink.minCharsForSuggest))
                     .onChange(async (value) => {
+                        if (!value.trim()) {
+                            return;
+                        }
                         const parsed = normalizeMagicWikilinkSettings({
                             ...this.plugin.settings.magicWikilink,
                             minCharsForSuggest: Number(value),
                         });
                         this.plugin.settings.magicWikilink.minCharsForSuggest = parsed.minCharsForSuggest;
-                        text.setValue(String(parsed.minCharsForSuggest));
                         await this.plugin.saveSettings();
                     });
+                text.inputEl.addEventListener("blur", () => {
+                    text.setValue(String(this.plugin.settings.magicWikilink.minCharsForSuggest));
+                });
+                return text;
             });
 
         new Setting(containerEl)
             .setName("Maximum suggestions")
-            .setDesc("Maximum wikilink suggestions shown in popup.")
+            .setDesc("Maximum wikilink suggestions shown in the popup (1–20).")
             .addText((text) => {
                 text.inputEl.addClass("wop-responsive-input");
-                return text
-                    .setPlaceholder("8")
+                text.setPlaceholder("8")
                     .setValue(String(this.plugin.settings.magicWikilink.maxSuggestions))
                     .onChange(async (value) => {
+                        if (!value.trim()) {
+                            return;
+                        }
                         const parsed = normalizeMagicWikilinkSettings({
                             ...this.plugin.settings.magicWikilink,
                             maxSuggestions: Number(value),
                         });
                         this.plugin.settings.magicWikilink.maxSuggestions = parsed.maxSuggestions;
-                        text.setValue(String(parsed.maxSuggestions));
                         await this.plugin.saveSettings();
                     });
+                text.inputEl.addEventListener("blur", () => {
+                    text.setValue(String(this.plugin.settings.magicWikilink.maxSuggestions));
+                });
+                return text;
             });
 
         new Setting(containerEl)

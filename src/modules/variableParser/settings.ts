@@ -1,5 +1,6 @@
 import { Notice, Setting } from "obsidian";
 import variableSeedData from "./defaultRules.json";
+import { uniqueIds as makeUniqueIds } from "../../utils/settings";
 
 interface VariableSettingsPluginApi {
     settings: {
@@ -36,22 +37,13 @@ function toSafeId(value: string, fallback: string): string {
     return id || fallback;
 }
 
-function makeUniqueIds(values: string[], prefix: string): string[] {
-    const seen = new Map<string, number>();
-    return values.map((value, index) => {
-        const base = toSafeId(value, `${prefix}-${index + 1}`);
-        const count = seen.get(base) ?? 0;
-        seen.set(base, count + 1);
-        return count === 0 ? base : `${base}-${count + 1}`;
-    });
-}
 
 function buildDefaultVariableRules(data: VariableSeedData): VariableRuleConfig[] {
     return (data.rules ?? []).map((rule, index) => ({
         id: toSafeId(rule.pattern, `rule-${index + 1}`),
         pattern: rule.pattern ?? "",
         replacement: rule.replacement ?? "",
-        enabled: true
+        enabled: true,
     }));
 }
 
@@ -59,8 +51,8 @@ function toSeedDataFromRules(rules: VariableRuleConfig[]): VariableSeedData {
     return {
         rules: rules.map((rule) => ({
             pattern: rule.pattern,
-            replacement: rule.replacement
-        }))
+            replacement: rule.replacement,
+        })),
     };
 }
 
@@ -75,7 +67,7 @@ function readFileAsText(file: File): Promise<string> {
 
 export const DEFAULT_VARIABLE_PARSER_SETTINGS: VariableParserSettings = {
     enabled: true,
-    rules: buildDefaultVariableRules(variableSeed)
+    rules: buildDefaultVariableRules(variableSeed),
 };
 
 export function normalizeVariableParserSettings(
@@ -92,10 +84,6 @@ export function normalizeVariableParserSettings(
         }))
     };
 
-    if (merged.rules.length === 0) {
-        merged.rules = DEFAULT_VARIABLE_PARSER_SETTINGS.rules.map((rule) => ({ ...rule }));
-    }
-
     const ruleIds = makeUniqueIds(merged.rules.map((rule) => rule.id), "rule");
     merged.rules.forEach((rule, index) => {
         rule.id = ruleIds[index] ?? `rule-${index + 1}`;
@@ -105,7 +93,7 @@ export function normalizeVariableParserSettings(
 }
 
 export class VariableParserSettingsRenderer {
-    private plugin: VariableSettingsPluginApi;
+    private readonly plugin: VariableSettingsPluginApi;
 
     constructor(plugin: VariableSettingsPluginApi) {
         this.plugin = plugin;
@@ -124,19 +112,18 @@ export class VariableParserSettingsRenderer {
                 }),
             );
 
-        panelEl.createEl("hr", { cls: "wop-section-divider" });
-
         new Setting(panelEl)
             .setName("Rules")
             .setDesc("Add or edit pattern replacements.")
+            .setHeading()
             .addButton((button) =>
                 button.setButtonText("+ Add rule").setCta().onClick(async () => {
                     const nextNumber = this.plugin.settings.variableParser.rules.length + 1;
                     this.plugin.settings.variableParser.rules.push({
-                        id: `rule-${nextNumber}`,
+                        id: `rule-${Date.now().toString(36)}-${nextNumber}`,
                         pattern: "",
                         replacement: "",
-                        enabled: true
+                        enabled: true,
                     });
                     this.plugin.settings.variableParser = normalizeVariableParserSettings(this.plugin.settings.variableParser);
                     await this.plugin.saveSettings();
@@ -183,15 +170,15 @@ export class VariableParserSettingsRenderer {
 
         new Setting(panelEl)
             .setName("Import or export rules")
-            .setDesc("Import rules from JSON or export current rules in json format.")
+            .setDesc("Import rules from JSON or export current rules as JSON.")
             .addButton((button) =>
                 button.setButtonText("Export JSON").onClick(() => {
                     this.exportRulesJson();
                 }),
             )
             .addButton((button) =>
-                button.setButtonText("Import JSON").onClick(async () => {
-                    await this.importRulesJson(refresh);
+                button.setButtonText("Import JSON").onClick(() => {
+                    this.importRulesJson(refresh);
                 }),
             );
     }
@@ -211,43 +198,37 @@ export class VariableParserSettingsRenderer {
         new Notice("Exported variable parser rules.");
     }
 
-    private async importRulesJson(refresh: () => void): Promise<void> {
+    private importRulesJson(refresh: () => void): void {
         const input = document.createElement("input");
         input.type = "file";
         input.accept = ".json,application/json";
 
-        input.addEventListener("change", async () => {
+        input.addEventListener("change", () => {
             const file = input.files?.[0];
             if (!file) {
                 return;
             }
 
-            try {
-                const raw = await readFileAsText(file);
-                const parsed = JSON.parse(raw) as Partial<VariableSeedData>;
-                if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.rules)) {
-                    new Notice("Invalid variable parser JSON format.");
-                    return;
-                }
+            void (async () => {
+                try {
+                    const raw = await readFileAsText(file);
+                    const parsed = JSON.parse(raw) as Partial<VariableSeedData>;
+                    if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.rules)) {
+                        new Notice("Invalid variable parser JSON format.");
+                        return;
+                    }
 
-                const confirmed = window.confirm(
-                    "Importing will replace all variable parser rules. Continue?",
-                );
-                if (!confirmed) {
-                    new Notice("Import canceled.");
-                    return;
+                    this.plugin.settings.variableParser.rules = buildDefaultVariableRules({
+                        rules: parsed.rules,
+                    });
+                    this.plugin.settings.variableParser = normalizeVariableParserSettings(this.plugin.settings.variableParser);
+                    await this.plugin.saveSettings();
+                    refresh();
+                    new Notice("Imported variable parser rules.");
+                } catch {
+                    new Notice("Failed to import variable parser rules.");
                 }
-
-                this.plugin.settings.variableParser.rules = buildDefaultVariableRules({
-                    rules: parsed.rules,
-                });
-                this.plugin.settings.variableParser = normalizeVariableParserSettings(this.plugin.settings.variableParser);
-                await this.plugin.saveSettings();
-                refresh();
-                new Notice("Imported variable parser rules.");
-            } catch (_error) {
-                new Notice("Failed to import variable parser rules.");
-            }
+            })();
         });
 
         input.click();

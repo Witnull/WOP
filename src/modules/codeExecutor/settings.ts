@@ -52,7 +52,7 @@ export function normalizeCodeExecutorSettings(
 }
 
 export class CodeExecutorSettingsRenderer {
-    private plugin: CodeExecutorSettingsPluginApi;
+    private readonly plugin: CodeExecutorSettingsPluginApi;
 
     constructor(plugin: CodeExecutorSettingsPluginApi) {
         this.plugin = plugin;
@@ -71,21 +71,26 @@ export class CodeExecutorSettingsRenderer {
 
         new Setting(containerEl)
             .setName("Code block language")
-            .setDesc("Language name used by the executor block. Example: wop-run")
+            .setDesc("Language name used by the executor block (e.g. wop-run). Reload Obsidian after changing.")
             .addText((text) => {
                 text.inputEl.addClass("wop-responsive-input");
-                return text
-                    .setPlaceholder("wop-run")
+                text.setPlaceholder("wop-run")
                     .setValue(this.plugin.settings.codeExecutor.codeBlockLanguage)
                     .onChange(async (value) => {
+                        if (!value.trim()) {
+                            return;
+                        }
                         const parsed = normalizeCodeExecutorSettings({
                             ...this.plugin.settings.codeExecutor,
                             codeBlockLanguage: value,
                         });
                         this.plugin.settings.codeExecutor.codeBlockLanguage = parsed.codeBlockLanguage;
-                        text.setValue(parsed.codeBlockLanguage);
                         await this.plugin.saveSettings();
                     });
+                text.inputEl.addEventListener("blur", () => {
+                    text.setValue(this.plugin.settings.codeExecutor.codeBlockLanguage);
+                });
+                return text;
             });
 
         new Setting(containerEl)
@@ -118,21 +123,26 @@ export class CodeExecutorSettingsRenderer {
 
         new Setting(containerEl)
             .setName("Max output lines")
-            .setDesc("Limit stored output lines per execution.")
+            .setDesc("Limit stored output lines per execution (10–600).")
             .addText((text) => {
                 text.inputEl.addClass("wop-responsive-input");
-                return text
-                    .setPlaceholder("120")
+                text.setPlaceholder("120")
                     .setValue(String(this.plugin.settings.codeExecutor.maxOutputLines))
                     .onChange(async (value) => {
+                        if (!value.trim()) {
+                            return;
+                        }
                         const parsed = normalizeCodeExecutorSettings({
                             ...this.plugin.settings.codeExecutor,
                             maxOutputLines: Number(value),
                         });
                         this.plugin.settings.codeExecutor.maxOutputLines = parsed.maxOutputLines;
-                        text.setValue(String(parsed.maxOutputLines));
                         await this.plugin.saveSettings();
                     });
+                text.inputEl.addEventListener("blur", () => {
+                    text.setValue(String(this.plugin.settings.codeExecutor.maxOutputLines));
+                });
+                return text;
             });
 
         const help = containerEl.createDiv({ cls: "wop-help-box" });
@@ -190,7 +200,7 @@ export class CodeExecutorSettingsRenderer {
         try {
             await navigator.clipboard.writeText(text);
             new Notice("Sample code copied.");
-        } catch (_error) {
+        } catch {
             new Notice("Could not copy sample code.");
         }
     }

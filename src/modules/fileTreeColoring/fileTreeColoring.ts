@@ -1,5 +1,4 @@
-
-import { App, TAbstractFile, TFile, TFolder } from "obsidian";
+import { App, TFile, TFolder, normalizePath as obsidianNormalizePath } from "obsidian";
 import type { FileTreeColorSettings } from "./settings";
 
 interface FileTreeColoringPluginApi {
@@ -8,6 +7,7 @@ interface FileTreeColoringPluginApi {
         fileTreeColoring: FileTreeColorSettings;
     };
     saveSettings: () => Promise<void>;
+    registerEvent: (eventRef: unknown) => void;
 }
 
 interface HslColor {
@@ -22,6 +22,7 @@ interface RgbColor {
     blue: number;
 }
 
+const FILE_EXPLORER_CONTAINER_SELECTOR = ".workspace-leaf-content[data-type='file-explorer']";
 const FILE_EXPLORER_SELECTOR =
     ".workspace-leaf-content[data-type='file-explorer'] .nav-file-title, .workspace-leaf-content[data-type='file-explorer'] .nav-folder-title";
 
@@ -40,11 +41,14 @@ function clamp(value: number, min: number, max: number): number {
 }
 
 function normalizePath(path: string): string {
-    return path
-        .trim()
-        .replace(/\\/g, "/")
-        .replace(/\/+$/, "");
+    const trimmed = path.trim();
+    if (!trimmed || trimmed === "/") {
+        return "";
+    }
+    const normalized = obsidianNormalizePath(trimmed);
+    return normalized === "/" ? "" : normalized;
 }
+
 function pathSegments(path: string): string[] {
     return normalizePath(path)
         .split("/")
@@ -186,6 +190,13 @@ export class FileTreeColoringModule {
         this.plugin.app.workspace.onLayoutReady(() => {
             this.refresh();
         });
+        this.plugin.registerEvent(
+            this.plugin.app.workspace.on("layout-change", () => {
+                if (this.plugin.settings.fileTreeColoring.enabled) {
+                    this.refresh();
+                }
+            }),
+        );
     }
 
     destroy(): void {
@@ -226,13 +237,21 @@ export class FileTreeColoringModule {
             return;
         }
 
+        const containers = document.querySelectorAll<HTMLElement>(FILE_EXPLORER_CONTAINER_SELECTOR);
+        if (containers.length === 0) {
+            return;
+        }
+
         this.observer = new MutationObserver(() => {
             this.scheduleApply();
         });
 
-        this.observer.observe(document.body, {
-            childList: true,
-            subtree: true,
+        // Observe only file-explorer containers instead of document.body to avoid editor typing overhead.
+        containers.forEach((container) => {
+            this.observer?.observe(container, {
+                childList: true,
+                subtree: true,
+            });
         });
     }
 
@@ -334,18 +353,9 @@ export class FileTreeColoringModule {
     ): void {
         const opacity = this.plugin.settings.fileTreeColoring.backgroundOpacity;
 
-        item.classList.remove(
-            "wop-filetree-folder",
-            "wop-filetree-note",
-        );
-
+        item.classList.remove("wop-filetree-folder", "wop-filetree-note");
         item.classList.add("wop-filetree-colored", options.className);
-
-        item.style.setProperty(
-            "--wop-filetree-bg",
-            applyOpacity(options.background, opacity),
-        );
-
+        item.style.setProperty("--wop-filetree-bg", applyOpacity(options.background, opacity));
         item.style.setProperty("--wop-filetree-text", options.text);
     }
 
@@ -368,7 +378,6 @@ export class FileTreeColoringModule {
         const normalized = normalizePath(folderPath);
 
         const cached = this.folderColorCache.get(normalized);
-
         if (cached) {
             return cached;
         }
@@ -376,24 +385,15 @@ export class FileTreeColoringModule {
         const depth = folderDepth(normalized);
         const rootPath = rootFolderPath(normalized) || "root";
 
-        const seedOverride =
-            this.plugin.settings.fileTreeColoring.folderSeeds[rootPath];
-
-        const seed = seedOverride
-            ? `${rootPath}:${seedOverride}`
-            : rootPath;
+        const seedOverride = this.plugin.settings.fileTreeColoring.folderSeeds[rootPath];
+        const seed = seedOverride ? `${rootPath}:${seedOverride}` : rootPath;
 
         const base = this.createBaseHsl(seed);
-
         const adjusted =
-            depth === 0
-                ? base
-                : this.createNestedFolderColor(base, normalized, depth);
+            depth === 0 ? base : this.createNestedFolderColor(base, normalized, depth);
 
         const result = safeBackgroundColor(adjusted);
-
         this.folderColorCache.set(normalized, result);
-
         return result;
     }
 
@@ -402,29 +402,16 @@ export class FileTreeColoringModule {
             hue: Math.floor(hashRatio(`${seed}:hue`) * 360),
             saturation:
                 SAFE_BG_SATURATION.min +
-                hashRatio(`${seed}:sat`) *
-                    (SAFE_BG_SATURATION.max - SAFE_BG_SATURATION.min),
+                hashRatio(`${seed}:sat`) * (SAFE_BG_SATURATION.max - SAFE_BG_SATURATION.min),
             lightness:
                 SAFE_BG_LIGHTNESS.min +
-                hashRatio(`${seed}:light`) *
-                    (SAFE_BG_LIGHTNESS.max - SAFE_BG_LIGHTNESS.min),
+                hashRatio(`${seed}:light`) * (SAFE_BG_LIGHTNESS.max - SAFE_BG_LIGHTNESS.min),
         };
     }
 
-    private createNestedFolderColor(
-        base: HslColor,
-        folderPath: string,
-        depth: number,
-    ): HslColor {
-        const saturationOffset =
-            (hashRatio(`${folderPath}:sat-offset`) - 0.5) * 10;
-
-        const lightnessDrop =
-            clamp(
-                5 + hashRatio(`${folderPath}:light-drop`) * 7,
-                4,
-                12,
-            ) * depth;
+    private createNestedFolderColor(base: HslColor, folderPath: string, depth: number): HslColor {
+        const saturationOffset = (hashRatio(`${folderPath}:sat-offset`) - 0.5) * 10;
+        const lightnessDrop = clamp(5 + hashRatio(`${folderPath}:light-drop`) * 7, 4, 12) * depth;
 
         return {
             hue: base.hue,
@@ -442,25 +429,18 @@ export class FileTreeColoringModule {
     }
 
     private getRootFileColor(filePath: string): string {
-        return safeBackgroundColor(
-            this.createBaseHsl(`root-file:${normalizePath(filePath)}`),
-        );
+        return safeBackgroundColor(this.createBaseHsl(`root-file:${normalizePath(filePath)}`));
     }
 
     private getTextColor(path: string): string {
         const normalized = normalizePath(path);
-
         const cached = this.textColorCache.get(normalized);
-
         if (cached) {
             return cached;
         }
 
-        const configured =
-            this.plugin.settings.fileTreeColoring.textColor.trim() || "#ffffff";
-
+        const configured = this.plugin.settings.fileTreeColoring.textColor.trim() || "#ffffff";
         this.textColorCache.set(normalized, configured);
-
         return configured;
     }
 }

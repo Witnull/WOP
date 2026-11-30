@@ -1,4 +1,12 @@
-import { App, Editor, EditorPosition, EditorSuggest, EditorSuggestTriggerInfo } from "obsidian";
+import {
+    App,
+    Editor,
+    EditorPosition,
+    EditorSuggest,
+    EditorSuggestTriggerInfo,
+    moment,
+} from "obsidian";
+import { isInsideCode } from "../../utils/editorContext";
 import type { SlashModuleSettings } from "./settings";
 
 interface SlashSuggestPluginApi {
@@ -6,10 +14,7 @@ interface SlashSuggestPluginApi {
     settings: {
         slash: SlashModuleSettings;
     };
-    registerEditorSuggest(
-        suggest: EditorSuggest<any>,
-    ): void;
-
+    registerEditorSuggest(suggest: EditorSuggest<SlashCommandItem>): void;
 }
 
 export interface SlashCommandItem {
@@ -17,11 +22,10 @@ export interface SlashCommandItem {
     title: string;
     description?: string;
     value: string;
-    run: (editor: Editor, context: EditorSuggestTriggerInfo) => void;
 }
 
 export class SlashCommandSuggest extends EditorSuggest<SlashCommandItem> {
-    plugin: SlashSuggestPluginApi;
+    private readonly plugin: SlashSuggestPluginApi;
     private activeGroupId: string | null = null;
 
     constructor(plugin: SlashSuggestPluginApi) {
@@ -33,8 +37,8 @@ export class SlashCommandSuggest extends EditorSuggest<SlashCommandItem> {
         this.plugin.registerEditorSuggest(this);
     }
 
-    onTrigger(cursor: EditorPosition, editor: Editor, _view: unknown): EditorSuggestTriggerInfo | null {
-        if (!this.plugin.settings.slash.enabled) {
+    onTrigger(cursor: EditorPosition, editor: Editor): EditorSuggestTriggerInfo | null {
+        if (!this.plugin.settings.slash.enabled || isInsideCode(editor, cursor)) {
             this.activeGroupId = null;
             return null;
         }
@@ -56,12 +60,10 @@ export class SlashCommandSuggest extends EditorSuggest<SlashCommandItem> {
         }
 
         this.activeGroupId = group.id;
-        const startPos = { line: cursor.line, ch: tokenStart };
-        const query = token.substring(group.trigger.length);
         return {
-            start: startPos,
+            start: { line: cursor.line, ch: tokenStart },
             end: cursor,
-            query
+            query: token.substring(group.trigger.length),
         };
     }
 
@@ -76,58 +78,53 @@ export class SlashCommandSuggest extends EditorSuggest<SlashCommandItem> {
             return [];
         }
 
-        const commands = group.commands
+        const commands: SlashCommandItem[] = group.commands
             .filter((cmd) => cmd.enabled && cmd.command.trim().length > 0)
             .map((cmd) => ({
                 id: cmd.id,
                 title: cmd.command,
                 description: cmd.alias || undefined,
                 value: cmd.value,
-                run: (editor: Editor) => {
-                    const output = cmd.value.includes("{{date}}")
-                        ? cmd.value.split("{{date}}").join(new Date().toISOString().slice(0, 10))
-                        : cmd.value;
-                    editor.replaceSelection(output);
-                }
             }));
 
         if (!query) {
             return commands;
         }
 
-        return commands.filter((cmd) =>
-            cmd.title.toLowerCase().includes(query) ||
-            (cmd.description?.toLowerCase() ?? "").includes(query),
+        return commands.filter(
+            (cmd) =>
+                cmd.title.toLowerCase().includes(query) ||
+                (cmd.description?.toLowerCase() ?? "").includes(query),
         );
     }
 
     renderSuggestion(item: SlashCommandItem, el: HTMLElement): void {
         el.addClass("wop-suggest-item");
-        const titleEl = el.createEl("div", { text: item.title });
-        titleEl.addClass("suggestion-title", "wop-suggest-title");
+        el.createEl("div", {
+            text: item.title,
+            cls: "suggestion-title wop-suggest-title",
+        });
         if (item.description) {
-            const descEl = el.createEl("div", { text: item.description });
-            descEl.addClass("suggestion-description", "wop-suggest-alias");
+            el.createEl("div", {
+                text: item.description,
+                cls: "suggestion-description wop-suggest-alias",
+            });
         }
     }
 
     selectSuggestion(item: SlashCommandItem): void {
         const context = this.context;
-        if (!context) {
+        if (!context?.editor) {
             return;
         }
 
         const editor = context.editor;
-        if (!editor) {
-            return;
-        }
+        const localDate = moment().format("YYYY-MM-DD");
+        const output = item.value.includes("{{date}}")
+            ? item.value.split("{{date}}").join(localDate)
+            : item.value;
 
-        const from = { line: editor.getCursor().line, ch: context.start.ch };
-        const to = { line: editor.getCursor().line, ch: context.end.ch };
-        editor.replaceRange("", from, to);
-        editor.setCursor(from);
-
-        item.run(editor, context);
+        editor.replaceRange(output, context.start, context.end);
         this.activeGroupId = null;
     }
 }

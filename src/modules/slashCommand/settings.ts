@@ -1,5 +1,6 @@
 import { Notice, Setting } from "obsidian";
 import slashSeedData from "./data.json";
+import { uniqueIds as makeUniqueIds } from "../../utils/settings";
 
 interface SlashSettingsPluginApi {
     settings: {
@@ -40,21 +41,13 @@ interface SlashSeedData {
 }
 
 const seed = slashSeedData as SlashSeedData;
+const FALLBACK_TRIGGERS = [">", "@", ":", ";", "+", "~", "$"];
 
 function toSafeId(value: string, fallback: string): string {
     const id = value.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
     return id || fallback;
 }
 
-function makeUniqueIds(values: string[], prefix: string): string[] {
-    const seen = new Map<string, number>();
-    return values.map((value, index) => {
-        const base = toSafeId(value, `${prefix}-${index + 1}`);
-        const count = seen.get(base) ?? 0;
-        seen.set(base, count + 1);
-        return count === 0 ? base : `${base}-${count + 1}`;
-    });
-}
 
 function readFileAsText(file: File): Promise<string> {
     return new Promise((resolve, reject) => {
@@ -71,14 +64,14 @@ function toSeedDataFromGroup(group: TriggerGroupConfig): SlashSeedData {
         acc[key] = {
             command: command.command,
             alias: command.alias?.trim() ? command.alias : null,
-            value: command.value
+            value: command.value,
         };
         return acc;
     }, {});
 
     return {
         hotKey: group.trigger,
-        commands
+        commands,
     };
 }
 
@@ -92,7 +85,7 @@ export function buildDefaultSlashCommands(data: SlashSeedData): SlashCommandConf
             command,
             alias: entry.alias?.trim() ?? "",
             value: entry.value ?? "",
-            enabled: true
+            enabled: true,
         };
     });
 }
@@ -104,9 +97,9 @@ export const DEFAULT_SLASH_SETTINGS: SlashModuleSettings = {
             id: "slash",
             trigger: seed.hotKey?.slice(0, 1) || "/",
             enabled: true,
-            commands: buildDefaultSlashCommands(seed)
-        }
-    ]
+            commands: buildDefaultSlashCommands(seed),
+        },
+    ],
 };
 
 export function normalizeSlashSettings(data: Partial<SlashModuleSettings> | null | undefined): SlashModuleSettings {
@@ -127,20 +120,6 @@ export function normalizeSlashSettings(data: Partial<SlashModuleSettings> | null
         }))
     };
 
-    if (merged.triggerGroups.length === 0) {
-        merged.triggerGroups = DEFAULT_SLASH_SETTINGS.triggerGroups.map((group) => ({
-            ...group,
-            commands: group.commands.map((command) => ({ ...command }))
-        }));
-    }
-
-    const defaultTrigger = seed.hotKey?.slice(0, 1) || "/";
-    const targetGroup =
-        merged.triggerGroups.find((group) => group.trigger === defaultTrigger) ?? merged.triggerGroups[0];
-    if (targetGroup && targetGroup.commands.length === 0) {
-        targetGroup.commands = buildDefaultSlashCommands(seed);
-    }
-
     const groupIds = makeUniqueIds(merged.triggerGroups.map((group) => group.id), "group");
     merged.triggerGroups.forEach((group, groupIndex) => {
         group.id = groupIds[groupIndex] ?? `group-${groupIndex + 1}`;
@@ -154,7 +133,7 @@ export function normalizeSlashSettings(data: Partial<SlashModuleSettings> | null
 }
 
 export class SlashModuleSettingsRenderer {
-    private plugin: SlashSettingsPluginApi;
+    private readonly plugin: SlashSettingsPluginApi;
     private activeGroupId: string | null = null;
 
     constructor(plugin: SlashSettingsPluginApi) {
@@ -172,19 +151,23 @@ export class SlashModuleSettingsRenderer {
                 }),
             );
 
-        containerEl.createEl("hr", { cls: "wop-section-divider" });
-        containerEl.createEl("h3", { text: "Trigger groups" });
+        new Setting(containerEl).setName("Trigger groups").setHeading();
 
         new Setting(containerEl)
             .setName("Add trigger group")
-            .setDesc("Create another command list per special char, for example '>'.")
+            .setDesc("Create another command list per trigger character, for example '>'.")
             .addButton((button) =>
                 button.setButtonText("+ Add group").onClick(async () => {
+                    const usedTriggers = new Set(
+                        this.plugin.settings.slash.triggerGroups.map((g) => g.trigger),
+                    );
+                    const nextTrigger =
+                        FALLBACK_TRIGGERS.find((ch) => !usedTriggers.has(ch)) ?? ">";
                     const nextNumber = this.plugin.settings.slash.triggerGroups.length + 1;
-                    const nextId = `group-${nextNumber}`;
+                    const nextId = `group-${Date.now().toString(36)}-${nextNumber}`;
                     this.plugin.settings.slash.triggerGroups.push({
                         id: nextId,
-                        trigger: ">",
+                        trigger: nextTrigger,
                         enabled: false,
                         commands: [
                             {
@@ -192,12 +175,16 @@ export class SlashModuleSettingsRenderer {
                                 command: "new-command",
                                 alias: "",
                                 value: "",
-                                enabled: false
-                            }
-                        ]
+                                enabled: false,
+                            },
+                        ],
                     });
                     this.plugin.settings.slash = normalizeSlashSettings(this.plugin.settings.slash);
-                    this.activeGroupId = nextId;
+                    const lastGroup =
+                        this.plugin.settings.slash.triggerGroups[
+                            this.plugin.settings.slash.triggerGroups.length - 1
+                        ];
+                    this.activeGroupId = lastGroup?.id ?? null;
                     await this.plugin.saveSettings();
                     refresh();
                 }),
@@ -217,7 +204,7 @@ export class SlashModuleSettingsRenderer {
             const label = `${group.trigger} Group ${groupIndex + 1}`;
             const tabButton = tabsEl.createEl("button", {
                 text: label,
-                cls: "wop-group-tab"
+                cls: "wop-group-tab",
             });
             if (group.id === this.activeGroupId) {
                 tabButton.addClass("is-active");
@@ -228,7 +215,6 @@ export class SlashModuleSettingsRenderer {
             });
         });
 
-        containerEl.createEl("hr", { cls: "wop-section-divider" });
         this.renderTriggerGroup(containerEl, this.activeGroupId, refresh);
     }
 
@@ -244,25 +230,21 @@ export class SlashModuleSettingsRenderer {
 
         const groupIndex = this.plugin.settings.slash.triggerGroups.findIndex((entry) => entry.id === groupId);
         const panelEl = containerEl.createDiv({ cls: "wop-group-panel" });
-        panelEl.createEl("h4", { text: `Group ${groupIndex + 1}: ${group.trigger}` });
+        new Setting(panelEl).setName(`Group ${groupIndex + 1}: ${group.trigger}`).setHeading();
 
         new Setting(panelEl)
             .setName("Trigger")
             .setDesc("One character that opens this command list.")
             .addText((text) => {
                 text.inputEl.addClass("wop-responsive-input");
-                return text.setPlaceholder("/").setValue(group.trigger).onChange(async (value) => {
-                    if (value.length > 1) {
-                        new Notice("Trigger must be exactly 1 character.");
-                    }
-                    const trigger = value.slice(0, 1);
-                    if (!trigger) {
-                        new Notice("Trigger must contain at least one character.");
-                        refresh();
+                text.setPlaceholder("/").setValue(group.trigger).onChange(async (value) => {
+                    if (!value) {
                         return;
                     }
-                    if (value !== trigger) {
+                    const trigger = value.slice(0, 1);
+                    if (value.length > 1) {
                         text.setValue(trigger);
+                        new Notice("Trigger must be exactly 1 character.");
                     }
 
                     const isTriggerUsed = this.plugin.settings.slash.triggerGroups.some(
@@ -270,15 +252,21 @@ export class SlashModuleSettingsRenderer {
                     );
                     if (isTriggerUsed) {
                         new Notice(`Trigger '${trigger}' is already used by another group.`);
-                        refresh();
+                        text.setValue(group.trigger);
                         return;
                     }
 
                     group.trigger = trigger;
                     this.plugin.settings.slash = normalizeSlashSettings(this.plugin.settings.slash);
                     await this.plugin.saveSettings();
+                });
+                text.inputEl.addEventListener("blur", () => {
+                    if (!text.getValue().trim()) {
+                        text.setValue(group.trigger);
+                    }
                     refresh();
                 });
+                return text;
             })
             .addToggle((toggle) =>
                 toggle
@@ -301,8 +289,6 @@ export class SlashModuleSettingsRenderer {
                 }),
             );
 
-        panelEl.createEl("hr", { cls: "wop-section-divider" });
-
         new Setting(panelEl)
             .setName("Commands")
             .setDesc("Manage commands in this trigger group.")
@@ -310,11 +296,11 @@ export class SlashModuleSettingsRenderer {
                 button.setButtonText("+ Add cmd").setCta().onClick(async () => {
                     const nextNumber = group.commands.length + 1;
                     group.commands.push({
-                        id: `${group.id}-cmd-${nextNumber}`,
+                        id: `${group.id}-cmd-${Date.now().toString(36)}-${nextNumber}`,
                         command: `command-${nextNumber}`,
                         alias: "",
                         value: "",
-                        enabled: true
+                        enabled: true,
                     });
                     this.plugin.settings.slash = normalizeSlashSettings(this.plugin.settings.slash);
                     await this.plugin.saveSettings();
@@ -367,7 +353,7 @@ export class SlashModuleSettingsRenderer {
 
         new Setting(panelEl)
             .setName("Load default commands")
-            .setDesc("Replace this group's command list with defaults from json.")
+            .setDesc("Replace this group's command list with defaults from JSON.")
             .addButton((button) =>
                 button.setButtonText("Load default commands").onClick(async () => {
                     group.commands = buildDefaultSlashCommands(seed);
@@ -379,15 +365,15 @@ export class SlashModuleSettingsRenderer {
 
         new Setting(panelEl)
             .setName("Import or export config")
-            .setDesc("Import commands into this group or export this group as json format.")
+            .setDesc("Import commands into this group or export this group as JSON.")
             .addButton((button) =>
                 button.setButtonText("Export JSON").onClick(() => {
                     this.exportGroupDataJson(group, groupIndex);
                 }),
             )
             .addButton((button) =>
-                button.setButtonText("Import JSON").onClick(async () => {
-                    await this.importGroupDataJson(group, refresh);
+                button.setButtonText("Import JSON").onClick(() => {
+                    this.importGroupDataJson(group, refresh);
                 }),
             );
     }
@@ -405,57 +391,53 @@ export class SlashModuleSettingsRenderer {
         link.click();
         link.remove();
         URL.revokeObjectURL(url);
-        new Notice("Exported group data.json");
+        new Notice("Exported group data.json.");
     }
 
-    private async importGroupDataJson(group: TriggerGroupConfig, refresh: () => void): Promise<void> {
+    private importGroupDataJson(group: TriggerGroupConfig, refresh: () => void): void {
         const input = document.createElement("input");
         input.type = "file";
         input.accept = ".json,application/json";
 
-        input.addEventListener("change", async () => {
+        input.addEventListener("change", () => {
             const file = input.files?.[0];
             if (!file) {
                 return;
             }
 
-            try {
-                const raw = await readFileAsText(file);
-                const parsed = JSON.parse(raw) as Partial<SlashSeedData>;
-                if (!parsed || typeof parsed !== "object" || !parsed.commands || typeof parsed.commands !== "object") {
-                    new Notice("Invalid data.json format.");
-                    return;
-                }
-
-                const importedCommands = buildDefaultSlashCommands({
-                    hotKey: String(parsed.hotKey ?? (group.trigger || "/")),
-                    commands: parsed.commands as Record<string, SlashSeedCommand>
-                });
-
-                const confirmed = window.confirm("Importing will replace all commands in this group. Continue?");
-                if (!confirmed) {
-                    new Notice("Import canceled.");
-                    return;
-                }
-
-                group.commands = importedCommands;
-                const importedTrigger = String(parsed.hotKey ?? "").slice(0, 1);
-                if (importedTrigger) {
-                    const alreadyUsed = this.plugin.settings.slash.triggerGroups.some(
-                        (entry) => entry.id !== group.id && entry.trigger === importedTrigger,
-                    );
-                    if (!alreadyUsed) {
-                        group.trigger = importedTrigger;
+            void (async () => {
+                try {
+                    const raw = await readFileAsText(file);
+                    const parsed = JSON.parse(raw) as Partial<SlashSeedData>;
+                    if (!parsed || typeof parsed !== "object" || !parsed.commands || typeof parsed.commands !== "object") {
+                        new Notice("Invalid data.json format.");
+                        return;
                     }
-                }
 
-                this.plugin.settings.slash = normalizeSlashSettings(this.plugin.settings.slash);
-                await this.plugin.saveSettings();
-                refresh();
-                new Notice("Imported data.json into this group.");
-            } catch (_error) {
-                new Notice("Failed to import json.");
-            }
+                    const importedCommands = buildDefaultSlashCommands({
+                        hotKey: String(parsed.hotKey ?? (group.trigger || "/")),
+                        commands: parsed.commands as Record<string, SlashSeedCommand>,
+                    });
+
+                    group.commands = importedCommands;
+                    const importedTrigger = String(parsed.hotKey ?? "").slice(0, 1);
+                    if (importedTrigger) {
+                        const alreadyUsed = this.plugin.settings.slash.triggerGroups.some(
+                            (entry) => entry.id !== group.id && entry.trigger === importedTrigger,
+                        );
+                        if (!alreadyUsed) {
+                            group.trigger = importedTrigger;
+                        }
+                    }
+
+                    this.plugin.settings.slash = normalizeSlashSettings(this.plugin.settings.slash);
+                    await this.plugin.saveSettings();
+                    refresh();
+                    new Notice("Imported data.json into this group.");
+                } catch {
+                    new Notice("Failed to import JSON.");
+                }
+            })();
         });
 
         input.click();

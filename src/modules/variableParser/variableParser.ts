@@ -1,5 +1,6 @@
 import { Editor } from "obsidian";
 import type { VariableParserSettings } from "./settings";
+import { isInsideCode } from "../../utils/editorContext";
 
 interface VariableParserPluginApi {
     registerEvent: (eventRef: unknown) => void;
@@ -35,7 +36,7 @@ export class VariableParserModule {
         }
 
         const activeRules = this.plugin.settings.variableParser.rules
-            .filter((rule) => rule.enabled && rule.pattern.length > 0)
+            .filter((rule) => rule.enabled && rule.pattern.length > 0 && rule.pattern !== rule.replacement)
             .slice()
             .sort((a, b) => b.pattern.length - a.pattern.length);
         if (activeRules.length === 0) {
@@ -43,6 +44,7 @@ export class VariableParserModule {
         }
 
         const cursor = editor.getCursor();
+        if (isInsideCode(editor, cursor)) return;
         const line = editor.getLine(cursor.line);
         const beforeCursor = line.substring(0, cursor.ch);
 
@@ -55,8 +57,9 @@ export class VariableParserModule {
             const end = { line: cursor.line, ch: cursor.ch };
             this.isApplying = true;
             try {
+                const offset = editor.posToOffset(start);
                 editor.replaceRange(rule.replacement, start, end);
-                editor.setCursor({ line: cursor.line, ch: start.ch + rule.replacement.length });
+                editor.setCursor(editor.offsetToPos(offset + rule.replacement.length));
             } finally {
                 this.isApplying = false;
             }

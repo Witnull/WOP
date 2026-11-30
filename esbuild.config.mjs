@@ -13,7 +13,7 @@ if you want to view the source, please visit the github repository of this plugi
 
 const prod = (process.argv[2] === "production");
 
-const buildDir = "D:/ObiVault/.obsidian/plugins/build/";
+const buildDir = process.env.WOP_BUILD_DIR || ".";
 const assetsToCopy = ["manifest.json", "styles.css"];
 
 async function copyAssets() {
@@ -22,7 +22,7 @@ async function copyAssets() {
 		assetsToCopy.map(async (file) => {
 			const src = file;
 			const dest = join(buildDir, file);
-			await copyFile(src, dest);
+            if (dirname(dest) !== ".") await copyFile(src, dest);
 		})
 	);
 }
@@ -53,7 +53,7 @@ const context = await esbuild.context({
 	logLevel: "info",
 	sourcemap: prod ? false : "inline",
 	treeShaking: true,
-	outfile: buildDir + "main.js",
+	outfile: join(buildDir, "main.js"),
 	minify: prod,
 });
 

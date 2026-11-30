@@ -1,5 +1,6 @@
 import { Plugin } from "obsidian";
 import { MyPluginSettings, WopSettingTab } from "./settings";
+import { normalizeSettings } from "./normalizeSettings";
 import { SlashCommandSuggest } from "./modules/slashCommand/slashCommand";
 import { VariableParserModule } from "./modules/variableParser/variableParser";
 import { TemplateCommandSuggest } from "./modules/templateCommand/templateCommand";
@@ -8,19 +9,24 @@ import { CodeExecutorModule } from "./modules/codeExecutor/codeExecutor";
 import { FileTreeColoringModule } from "./modules/fileTreeColoring/fileTreeColoring";
 //import { PerNoteEncryptModule } from "./modules/perNoteEncrypt/perNoteEncrypt";
 import { AutoNoteFolderNRenameModule } from "./modules/autoNoteFolderNRename/autoNoteFolderNRename";
+import { AssistantDotModule } from "./modules/assistantDot/assistantDot";
+import { InstaNoteModule } from "./modules/instaNote/instaNote";
+import { TranscribeModule } from "./modules/transcribe/transcribe";
 
 export default class MyPlugin extends Plugin {
 	settings!: MyPluginSettings;
 	fileTreeColoring!: FileTreeColoringModule;
 	autoFolderRename!: AutoNoteFolderNRenameModule;
-
-
+	assistantDot!: AssistantDotModule;
+	instaNote!: InstaNoteModule;
+	transcribe!: TranscribeModule;
+	private saveQueue: Promise<void> = Promise.resolve();
 
 	async onload() {
 		await this.loadSettings();
 		this.fileTreeColoring = new FileTreeColoringModule(this);
 		this.fileTreeColoring.register();
-		this.autoFolderRename =new AutoNoteFolderNRenameModule(this);
+		this.autoFolderRename = new AutoNoteFolderNRenameModule(this);
 		this.autoFolderRename.register();
 
 		new SlashCommandSuggest(this).register();
@@ -29,21 +35,37 @@ export default class MyPlugin extends Plugin {
 		new MagicWikilinkModule(this).register();
 		new CodeExecutorModule(this).register();
 
+		// Register Assistant Dot host first so mode modules can attach to it.
+		this.assistantDot = new AssistantDotModule(this);
+		this.assistantDot.register();
+
+		this.instaNote = new InstaNoteModule(this);
+		this.instaNote.register();
+
+		this.transcribe = new TranscribeModule(this);
+		this.transcribe.register();
+
 		// Add plugin settings UI for triggers and command lists.
 		this.addSettingTab(new WopSettingTab(this.app, this));
 	}
 
 	onunload() {
+		this.transcribe?.destroy();
+		this.instaNote?.destroy();
+		this.assistantDot?.destroy();
 		this.fileTreeColoring?.destroy();
+		this.autoFolderRename?.destroy();
 		// this.encryptModule?.destroy();
 	}
 
 	async loadSettings() {
-		const data = await this.loadData();
-		this.settings = data;
+		this.settings = normalizeSettings(await this.loadData());
 	}
 
 	async saveSettings() {
-		await this.saveData(this.settings);
+		const snapshot = JSON.parse(JSON.stringify(this.settings)) as MyPluginSettings;
+		const save = this.saveQueue.catch(() => undefined).then(() => this.saveData(snapshot));
+		this.saveQueue = save;
+		await save;
 	}
 }

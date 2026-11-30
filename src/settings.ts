@@ -1,4 +1,4 @@
-import { App, PluginSettingTab } from "obsidian";
+import { App, PluginSettingTab, Setting } from "obsidian";
 import type MyPlugin from "./main";
 
 import {
@@ -42,6 +42,21 @@ import {
     autoFolderNoteAndRenameSettingsRenderer,
     DEFAULT_AUTO_FOLDER_RENAME_SETTINGS,
 } from "./modules/autoNoteFolderNRename/settings";
+import {
+    AssistantDotSettings,
+    AssistantDotSettingsRenderer,
+    DEFAULT_ASSISTANT_DOT_SETTINGS,
+} from "./modules/assistantDot/settings";
+import {
+    DEFAULT_INSTA_NOTE_SETTINGS,
+    InstaNoteSettings,
+    InstaNoteSettingsRenderer,
+} from "./modules/instaNote/settings";
+import {
+    DEFAULT_TRANSCRIBE_SETTINGS,
+    TranscribeSettings,
+    TranscribeSettingsRenderer,
+} from "./modules/transcribe/settings";
 
 const MODULE_SLASH = "slash";
 const MODULE_VARIABLE_PARSER = "variable-parser";
@@ -50,7 +65,10 @@ const MODULE_MAGIC_WIKILINK = "magic-wikilink";
 const MODULE_CODE_EXECUTOR = "code-executor";
 const MODULE_FILE_TREE_COLORS = "file-tree-colors";
 // const MODULE_PER_NOTE_ENCRYPT = "per-note-encrypt";
-const MODULE_AUTO_FOLDERNOTE_N_RENAME = "folder-note-n-rename"
+const MODULE_AUTO_FOLDERNOTE_N_RENAME = "folder-note-n-rename";
+const MODULE_ASSISTANT_DOT = "assistant-dot";
+const MODULE_INSTA_NOTE = "insta-note";
+const MODULE_TRANSCRIBE = "transcribe";
 
 type ModuleId =
     | typeof MODULE_SLASH
@@ -59,9 +77,28 @@ type ModuleId =
     | typeof MODULE_MAGIC_WIKILINK
     | typeof MODULE_CODE_EXECUTOR
     | typeof MODULE_FILE_TREE_COLORS
-    | typeof MODULE_AUTO_FOLDERNOTE_N_RENAME;
-// | typeof MODULE_PER_NOTE_ENCRYPT;
+    | typeof MODULE_AUTO_FOLDERNOTE_N_RENAME
+    | typeof MODULE_ASSISTANT_DOT
+    | typeof MODULE_INSTA_NOTE
+    | typeof MODULE_TRANSCRIBE;
 
+interface ModuleTabSpec {
+    id: ModuleId;
+    label: string;
+}
+
+const MODULE_TABS: ModuleTabSpec[] = [
+    { id: MODULE_SLASH, label: "/ Slash commands" },
+    { id: MODULE_VARIABLE_PARSER, label: "* Variable parser" },
+    { id: MODULE_TEMPLATE_COMMAND, label: "! Templates importer" },
+    { id: MODULE_MAGIC_WIKILINK, label: "[[ Magic wikilink" },
+    { id: MODULE_CODE_EXECUTOR, label: "[<> Code executor" },
+    { id: MODULE_FILE_TREE_COLORS, label: "Tree colors" },
+    { id: MODULE_AUTO_FOLDERNOTE_N_RENAME, label: "Auto folder note" },
+    { id: MODULE_ASSISTANT_DOT, label: "Assistant dot" },
+    { id: MODULE_INSTA_NOTE, label: "Insta note" },
+    { id: MODULE_TRANSCRIBE, label: "Transcribe" },
+];
 
 export interface MyPluginSettings {
     slash: SlashModuleSettings;
@@ -72,6 +109,9 @@ export interface MyPluginSettings {
     fileTreeColoring: FileTreeColorSettings;
     //perNoteEncrypt: PerNoteEncryptSettings;
     autoFolderNoteAndRename: autoFolderNoteAndRenameSettings;
+    assistantDot: AssistantDotSettings;
+    instaNote: InstaNoteSettings;
+    transcribe: TranscribeSettings;
 }
 
 export const DEFAULT_SETTINGS: MyPluginSettings = {
@@ -83,8 +123,10 @@ export const DEFAULT_SETTINGS: MyPluginSettings = {
     fileTreeColoring: DEFAULT_FILE_TREE_COLOR_SETTINGS,
     //perNoteEncrypt: DEFAULT_PER_NOTE_ENCRYPT_SETTINGS,
     autoFolderNoteAndRename: DEFAULT_AUTO_FOLDER_RENAME_SETTINGS,
+    assistantDot: DEFAULT_ASSISTANT_DOT_SETTINGS,
+    instaNote: DEFAULT_INSTA_NOTE_SETTINGS,
+    transcribe: DEFAULT_TRANSCRIBE_SETTINGS,
 };
-
 
 export class WopSettingTab extends PluginSettingTab {
     plugin: MyPlugin;
@@ -95,8 +137,10 @@ export class WopSettingTab extends PluginSettingTab {
     private readonly magicWikilinkRenderer: MagicWikilinkSettingsRenderer;
     private readonly codeExecutorRenderer: CodeExecutorSettingsRenderer;
     private readonly fileTreeColorRenderer: FileTreeColorSettingsRenderer;
-    //private readonly perNoteEncryptRenderer: PerNoteEncryptSettingsRenderer;
     private readonly autoFolderNoteAndRenameSettingsRenderer: autoFolderNoteAndRenameSettingsRenderer;
+    private readonly assistantDotRenderer: AssistantDotSettingsRenderer;
+    private readonly instaNoteRenderer: InstaNoteSettingsRenderer;
+    private readonly transcribeRenderer: TranscribeSettingsRenderer;
 
     constructor(app: App, plugin: MyPlugin) {
         super(app, plugin);
@@ -107,120 +151,37 @@ export class WopSettingTab extends PluginSettingTab {
         this.magicWikilinkRenderer = new MagicWikilinkSettingsRenderer(plugin);
         this.codeExecutorRenderer = new CodeExecutorSettingsRenderer(plugin);
         this.fileTreeColorRenderer = new FileTreeColorSettingsRenderer(plugin);
-        //this.perNoteEncryptRenderer = new PerNoteEncryptSettingsRenderer(plugin);
         this.autoFolderNoteAndRenameSettingsRenderer = new autoFolderNoteAndRenameSettingsRenderer(plugin);
+        this.assistantDotRenderer = new AssistantDotSettingsRenderer(plugin);
+        this.instaNoteRenderer = new InstaNoteSettingsRenderer(plugin);
+        this.transcribeRenderer = new TranscribeSettingsRenderer(plugin);
     }
 
     display(): void {
         const { containerEl } = this;
 
         containerEl.empty();
-        containerEl.createEl("h2", { text: "Settings" });
+        new Setting(containerEl).setName("WOP modules").setHeading();
 
         const moduleTabsEl = containerEl.createDiv({ cls: "wop-module-tabs" });
-        const slashModuleButton = moduleTabsEl.createEl("button", {
-            text: "/ Slash commands",
-            cls: "wop-module-tab",
-        });
-        const variableParserButton = moduleTabsEl.createEl("button", {
-            text: "* Variable parser",
-            cls: "wop-module-tab",
-        });
-        const templateCommandButton = moduleTabsEl.createEl("button", {
-            text: "! Templates importer",
-            cls: "wop-module-tab",
-        });
-        const magicWikilinkButton = moduleTabsEl.createEl("button", {
-            text: "[[ Magic wikilink",
-            cls: "wop-module-tab",
-        });
-        const codeExecutorButton = moduleTabsEl.createEl("button", {
-            text: "[<> Code executor",
-            cls: "wop-module-tab",
-        });
-        const fileTreeColorButton = moduleTabsEl.createEl("button", {
-            text: "Tree colors",
-            cls: "wop-module-tab",
-        });
-        // const perNoteEncryptButton = moduleTabsEl.createEl("button", {
-        //     text: "Per-note encrypt",
-        //     cls: "wop-module-tab",
-        // });
-        const autoFolderNoteAndRenameSettingsButton = moduleTabsEl.createEl("button", {
-            text: "Auto Folder Note",
-            cls: "wop-module-tab"
-        })
-
-        if (this.activeModuleId === MODULE_SLASH) {
-            slashModuleButton.addClass("is-active");
+        for (const tab of MODULE_TABS) {
+            const btn = moduleTabsEl.createEl("button", {
+                text: tab.label,
+                cls: "wop-module-tab",
+            });
+            if (this.activeModuleId === tab.id) {
+                btn.addClass("is-active");
+            }
+            btn.addEventListener("click", () => {
+                this.activeModuleId = tab.id;
+                this.display();
+            });
         }
-        if (this.activeModuleId === MODULE_VARIABLE_PARSER) {
-            variableParserButton.addClass("is-active");
-        }
-        if (this.activeModuleId === MODULE_TEMPLATE_COMMAND) {
-            templateCommandButton.addClass("is-active");
-        }
-        if (this.activeModuleId === MODULE_MAGIC_WIKILINK) {
-            magicWikilinkButton.addClass("is-active");
-        }
-        if (this.activeModuleId === MODULE_CODE_EXECUTOR) {
-            codeExecutorButton.addClass("is-active");
-        }
-        if (this.activeModuleId === MODULE_FILE_TREE_COLORS) {
-            fileTreeColorButton.addClass("is-active");
-        }
-        // if (this.activeModuleId === MODULE_PER_NOTE_ENCRYPT) {
-        //     perNoteEncryptButton.addClass("is-active");
-        // }
-        if (this.activeModuleId == MODULE_AUTO_FOLDERNOTE_N_RENAME) {
-            autoFolderNoteAndRenameSettingsButton.addClass("is-active");
-        }
-
-        slashModuleButton.addEventListener("click", () => {
-            this.activeModuleId = MODULE_SLASH;
-            this.display();
-        });
-
-        variableParserButton.addEventListener("click", () => {
-            this.activeModuleId = MODULE_VARIABLE_PARSER;
-            this.display();
-        });
-
-        templateCommandButton.addEventListener("click", () => {
-            this.activeModuleId = MODULE_TEMPLATE_COMMAND;
-            this.display();
-        });
-
-        magicWikilinkButton.addEventListener("click", () => {
-            this.activeModuleId = MODULE_MAGIC_WIKILINK;
-            this.display();
-        });
-
-        codeExecutorButton.addEventListener("click", () => {
-            this.activeModuleId = MODULE_CODE_EXECUTOR;
-            this.display();
-        });
-
-        fileTreeColorButton.addEventListener("click", () => {
-            this.activeModuleId = MODULE_FILE_TREE_COLORS;
-            this.display();
-        });
-
-        // perNoteEncryptButton.addEventListener("click", () => {
-        //     this.activeModuleId = MODULE_PER_NOTE_ENCRYPT;
-        //     this.display();
-        // });
-
-        autoFolderNoteAndRenameSettingsButton.addEventListener("click", () => {
-            this.activeModuleId = MODULE_AUTO_FOLDERNOTE_N_RENAME;
-            this.display();
-        })
 
         window.requestAnimationFrame(() => {
             const activeTab = moduleTabsEl.querySelector<HTMLButtonElement>(".wop-module-tab.is-active");
             activeTab?.scrollIntoView({ block: "nearest", inline: "center" });
         });
-
 
         containerEl.createEl("hr", { cls: "wop-section-divider" });
 
@@ -237,13 +198,14 @@ export class WopSettingTab extends PluginSettingTab {
             this.codeExecutorRenderer.render(modulePanelEl);
         } else if (this.activeModuleId === MODULE_FILE_TREE_COLORS) {
             this.fileTreeColorRenderer.render(modulePanelEl);
-        }
-        // } else if (this.activeModuleId === MODULE_PER_NOTE_ENCRYPT) {
-        //     this.perNoteEncryptRenderer.render(modulePanelEl);
-        // }
-        else if (this.activeModuleId == MODULE_AUTO_FOLDERNOTE_N_RENAME) {
-            // this.SettingsRenderer.render(modulePanelEl);
+        } else if (this.activeModuleId === MODULE_AUTO_FOLDERNOTE_N_RENAME) {
             this.autoFolderNoteAndRenameSettingsRenderer.render(modulePanelEl, () => this.display());
+        } else if (this.activeModuleId === MODULE_ASSISTANT_DOT) {
+            this.assistantDotRenderer.render(modulePanelEl);
+        } else if (this.activeModuleId === MODULE_INSTA_NOTE) {
+            this.instaNoteRenderer.render(modulePanelEl);
+        } else if (this.activeModuleId === MODULE_TRANSCRIBE) {
+            this.transcribeRenderer.render(modulePanelEl, () => this.display());
         }
     }
 }

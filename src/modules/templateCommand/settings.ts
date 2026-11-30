@@ -1,4 +1,4 @@
-import { App, Modal, Notice, Setting, TFolder, normalizePath } from "obsidian";
+import { App, Notice, Setting, TFolder, normalizePath } from "obsidian";
 
 interface TemplateSettingsPluginApi {
     app: App;
@@ -8,33 +8,8 @@ interface TemplateSettingsPluginApi {
     saveSettings: () => Promise<void>;
 }
 
-class InvalidTemplateFolderModal extends Modal {
-    private readonly folderPath: string;
-
-    constructor(app: App, folderPath: string) {
-        super(app);
-        this.folderPath = folderPath;
-    }
-
-    onOpen(): void {
-        const { contentEl } = this;
-        contentEl.empty();
-        contentEl.createEl("h3", { text: "Template folder not found" });
-        contentEl.createEl("p", {
-            text: `The folder '${this.folderPath}' does not exist in your vault.`,
-        });
-        contentEl.createEl("p", {
-            text: "Create the folder or update Template folder in settings.",
-        });
-    }
-
-    onClose(): void {
-        this.contentEl.empty();
-    }
-}
-
 function doesTemplateFolderExist(app: App, folderPath: string): boolean {
-    const normalized = normalizePath(folderPath.trim()).replace(/\/+$/, "");
+    const normalized = normalizePath(folderPath.trim()).replace(/^\/+|\/+$/g, "");
     if (!normalized) {
         return false;
     }
@@ -62,14 +37,15 @@ export function normalizeTemplateCommandSettings(
     const folder = rawFolder.length > 0 ? rawFolder : DEFAULT_TEMPLATE_COMMAND_SETTINGS.templateFolder;
     return {
         enabled: data?.enabled ?? DEFAULT_TEMPLATE_COMMAND_SETTINGS.enabled,
-        trigger: (data?.trigger ?? DEFAULT_TEMPLATE_COMMAND_SETTINGS.trigger).slice(0, 1) || DEFAULT_TEMPLATE_COMMAND_SETTINGS.trigger,
+        trigger:
+            (data?.trigger ?? DEFAULT_TEMPLATE_COMMAND_SETTINGS.trigger).slice(0, 1) ||
+            DEFAULT_TEMPLATE_COMMAND_SETTINGS.trigger,
         templateFolder: folder,
     };
 }
 
 export class TemplateCommandSettingsRenderer {
-    private plugin: TemplateSettingsPluginApi;
-    private lastWarnedInvalidPath: string | null = null;
+    private readonly plugin: TemplateSettingsPluginApi;
 
     constructor(plugin: TemplateSettingsPluginApi) {
         this.plugin = plugin;
@@ -91,8 +67,7 @@ export class TemplateCommandSettingsRenderer {
             .setDesc("One character used to open template suggestions.")
             .addText((text) => {
                 text.inputEl.addClass("wop-responsive-input");
-                return text
-                    .setPlaceholder("!")
+                text.setPlaceholder("!")
                     .setValue(this.plugin.settings.templateCommand.trigger)
                     .onChange(async (value) => {
                         if (value.length > 1) {
@@ -108,6 +83,12 @@ export class TemplateCommandSettingsRenderer {
                         this.plugin.settings.templateCommand.trigger = next;
                         await this.plugin.saveSettings();
                     });
+                text.inputEl.addEventListener("blur", () => {
+                    if (!text.getValue().trim()) {
+                        text.setValue(this.plugin.settings.templateCommand.trigger);
+                    }
+                });
+                return text;
             });
 
         new Setting(containerEl)
@@ -115,33 +96,20 @@ export class TemplateCommandSettingsRenderer {
             .setDesc("Folder path to scan for template files. Example: templates/")
             .addText((text) => {
                 text.inputEl.addClass("wop-responsive-input");
-                return text
-                    .setPlaceholder("templates/")
+                text.setPlaceholder("templates/")
                     .setValue(this.plugin.settings.templateCommand.templateFolder)
                     .onChange(async (value) => {
-                        this.plugin.settings.templateCommand.templateFolder = value;
+                        this.plugin.settings.templateCommand.templateFolder = value.trim();
                         await this.plugin.saveSettings();
-                        this.warnInvalidFolderOnce(value);
                     });
+                // Validate on blur with a non-blocking Notice instead of a modal on every keystroke.
+                text.inputEl.addEventListener("blur", () => {
+                    const folder = text.getValue().trim();
+                    if (folder && !doesTemplateFolderExist(this.plugin.app, folder)) {
+                        new Notice(`Template folder '${folder}' does not exist in your vault yet.`);
+                    }
+                });
+                return text;
             });
-    }
-
-    private warnInvalidFolderOnce(folderPath: string): void {
-        const trimmed = folderPath.trim();
-        if (!trimmed) {
-            return;
-        }
-
-        if (doesTemplateFolderExist(this.plugin.app, trimmed)) {
-            this.lastWarnedInvalidPath = null;
-            return;
-        }
-
-        if (this.lastWarnedInvalidPath === trimmed) {
-            return;
-        }
-
-        this.lastWarnedInvalidPath = trimmed;
-        new InvalidTemplateFolderModal(this.plugin.app, trimmed).open();
     }
 }
