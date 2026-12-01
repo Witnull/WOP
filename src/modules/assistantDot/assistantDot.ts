@@ -33,6 +33,7 @@ interface ElectronBrowserWindowLike {
     setOpacity?: (opacity: number) => void;
     setResizable?: (resizable: boolean) => void;
     on: (event: string, listener: (...args: unknown[]) => void) => void;
+    removeListener?: (event: string, listener: (...args: unknown[]) => void) => void;
 }
 
 interface ElectronScreenLike {

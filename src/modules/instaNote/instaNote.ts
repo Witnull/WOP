@@ -13,6 +13,7 @@ import {
     setIcon,
 } from "obsidian";
 import { AssistantDotModule, getElectronRemote } from "../assistantDot/assistantDot";
+import { InstaNotePopoutWindow } from "./popoutWindow";
 import type { InstaNoteSettings } from "./settings";
 import { safeNoteTitle } from "../../utils/vaultPaths";
 
@@ -109,10 +110,15 @@ export class InstaNoteModule {
     private readonly trackedLeaves = new WeakSet<WorkspaceLeaf>();
     private readonly breadcrumbSyncCallbacks = new Map<WorkspaceLeaf, (file: TFile) => void>();
     private readonly topbarObservers = new Map<WorkspaceLeaf, ResizeObserver>();
-    private activePopoutLeaf: WorkspaceLeaf | null = null;
+    private readonly popout: InstaNotePopoutWindow;
 
     constructor(plugin: InstaNotePluginApi) {
         this.plugin = plugin;
+        this.popout = new InstaNotePopoutWindow(plugin, (leaf) => {
+            this.breadcrumbSyncCallbacks.delete(leaf);
+            this.topbarObservers.get(leaf)?.disconnect();
+            this.topbarObservers.delete(leaf);
+        });
     }
 
     register(): void {
@@ -173,7 +179,7 @@ export class InstaNoteModule {
         this.breadcrumbSyncCallbacks.clear();
         this.topbarObservers.forEach((observer) => observer.disconnect());
         this.topbarObservers.clear();
-        this.activePopoutLeaf = null;
+        this.popout.destroy();
     }
 
     async openInstaNotePopout(): Promise<void> {
@@ -183,83 +189,15 @@ export class InstaNoteModule {
             return;
         }
 
-        // Reuse and focus the existing Insta Note popout window if it is still open.
-        if (this.focusExistingPopout()) {
-            return;
-        }
-
-        const leaf = this.plugin.app.workspace.openPopoutLeaf({
-            size: {
-                width: cfg.popoutWidth,
-                height: cfg.popoutHeight,
-            },
-        });
-        this.activePopoutLeaf = leaf;
-        this.trackedLeaves.add(leaf);
-
-        const initialFile = this.resolveInitialNote();
-        if (initialFile) {
-            await leaf.openFile(initialFile, { active: true });
-        }
-
-        window.setTimeout(() => {
-            this.configurePopoutWindow(leaf);
-            this.mountNavigator(leaf, initialFile);
-        }, 60);
-    }
-
-    private focusExistingPopout(): boolean {
-        const leaf = this.activePopoutLeaf;
-        if (!leaf) {
-            return false;
-        }
-
-        let container: HTMLElement | null = null;
-        try {
-            container = this.getLeafContainer(leaf);
-        } catch {
-            this.activePopoutLeaf = null;
-            return false;
-        }
-
-        if (!container?.isConnected) {
-            this.activePopoutLeaf = null;
-            return false;
-        }
-
-        const leafWin = (container as HTMLElement & { win?: Window }).win;
-        if (!leafWin || leafWin.closed) {
-            this.activePopoutLeaf = null;
-            return false;
-        }
-
-        const remote = getElectronRemote(leafWin);
-        if (remote) {
-            try {
-                const browserWin = remote.getCurrentWindow();
-                if (browserWin.isDestroyed()) {
-                    this.activePopoutLeaf = null;
-                    return false;
-                }
-                if (browserWin.isMinimized()) {
-                    browserWin.restore();
-                }
-                browserWin.show();
-                const stayOnTop = this.plugin.settings.instaNote.alwaysOnTop;
-                browserWin.setAlwaysOnTop(true, "floating");
-                browserWin.focus();
-                if (!stayOnTop) {
-                    browserWin.setAlwaysOnTop(false);
-                }
-            } catch {
-                leafWin.focus();
+        await this.popout.open(async (leaf) => {
+            this.trackedLeaves.add(leaf);
+            const file = this.resolveInitialNote();
+            if (file) {
+                try { await leaf.openFile(file, { active: true }); }
+                catch { new Notice("Could not restore the previous Insta Note."); return null; }
             }
-        } else {
-            leafWin.focus();
-        }
-
-        this.plugin.app.workspace.setActiveLeaf(leaf, { focus: true });
-        return true;
+            return file;
+        }, (leaf, file) => this.mountNavigator(leaf, file));
     }
 
     private resolveInitialNote(): TFile | null {
@@ -311,74 +249,6 @@ export class InstaNoteModule {
 
     private getLeafContainer(leaf: WorkspaceLeaf): HTMLElement {
         return leaf.view.containerEl.closest<HTMLElement>(".workspace-leaf") ?? leaf.view.containerEl;
-    }
-
-    private configurePopoutWindow(leaf: WorkspaceLeaf): void {
-        const cfg = this.plugin.settings.instaNote;
-        const leafWin = (this.getLeafContainer(leaf) as HTMLElement & { win?: Window }).win ?? window;
-        const remote = getElectronRemote(leafWin);
-        if (!remote) {
-            return;
-        }
-
-        try {
-            const browserWin = remote.getCurrentWindow();
-            browserWin.setResizable?.(true);
-            browserWin.setAlwaysOnTop(cfg.alwaysOnTop, "floating");
-            browserWin.setOpacity?.(cfg.opacity);
-            if (browserWin.isMinimized()) {
-                browserWin.restore();
-            }
-            browserWin.show();
-            browserWin.focus();
-
-            if (cfg.rememberSize) {
-                let saveTimer: number | null = null;
-                browserWin.on("resize", () => {
-                    if (saveTimer !== null) {
-                        window.clearTimeout(saveTimer);
-                    }
-                    saveTimer = window.setTimeout(() => {
-                        if (browserWin.isDestroyed()) {
-                            return;
-                        }
-                        const bounds = browserWin.getBounds();
-                        if (bounds.width >= 280 && bounds.height >= 240) {
-                            this.plugin.settings.instaNote.popoutWidth = bounds.width;
-                            this.plugin.settings.instaNote.popoutHeight = bounds.height;
-                            void this.plugin.saveSettings();
-                        }
-                    }, 350);
-                });
-            }
-
-            browserWin.on("close", () => {
-                if (this.activePopoutLeaf === leaf) {
-                    this.activePopoutLeaf = null;
-                }
-                this.breadcrumbSyncCallbacks.delete(leaf);
-                this.topbarObservers.get(leaf)?.disconnect();
-                this.topbarObservers.delete(leaf);
-                let dirty = false;
-                if (this.plugin.settings.instaNote.rememberSize && !browserWin.isDestroyed()) {
-                    const bounds = browserWin.getBounds();
-                    if (bounds.width >= 280 && bounds.height >= 240) {
-                        this.plugin.settings.instaNote.popoutWidth = bounds.width;
-                        this.plugin.settings.instaNote.popoutHeight = bounds.height;
-                        dirty = true;
-                    }
-                }
-                if (this.plugin.settings.instaNote.restoreLastTab && leaf.view instanceof MarkdownView && leaf.view.file) {
-                    this.plugin.settings.instaNote.lastOpenedNotePath = leaf.view.file.path;
-                    dirty = true;
-                }
-                if (dirty) {
-                    void this.plugin.saveSettings();
-                }
-            });
-        } catch {
-            // Gracefully ignore if Electron window controls are restricted.
-        }
     }
 
     /**
@@ -971,7 +841,7 @@ export class InstaNoteModule {
     }
 
     private applyPopoutOpacity(leaf: WorkspaceLeaf, opacity: number): void {
-        const leafWin = (this.getLeafContainer(leaf) as HTMLElement & { win?: Window }).win ?? window;
+        const leafWin = leaf.getContainer().win;
         const remote = getElectronRemote(leafWin);
         try {
             remote?.getCurrentWindow().setOpacity?.(opacity);
@@ -981,7 +851,7 @@ export class InstaNoteModule {
     }
 
     private applyPopoutAlwaysOnTop(leaf: WorkspaceLeaf, alwaysOnTop: boolean): void {
-        const leafWin = (this.getLeafContainer(leaf) as HTMLElement & { win?: Window }).win ?? window;
+        const leafWin = leaf.getContainer().win;
         const remote = getElectronRemote(leafWin);
         try {
             remote?.getCurrentWindow().setAlwaysOnTop(alwaysOnTop, "floating");

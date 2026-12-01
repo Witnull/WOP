@@ -10,6 +10,8 @@ export interface InstaNoteSettings {
     filenamePrefix: string;
     popoutWidth: number;
     popoutHeight: number;
+    popoutX: number | null;
+    popoutY: number | null;
     alwaysOnTop: boolean;
     opacity: number;
     rememberSize: boolean;
@@ -24,6 +26,8 @@ export const DEFAULT_INSTA_NOTE_SETTINGS: InstaNoteSettings = {
     filenamePrefix: "Untitled",
     popoutWidth: 480,
     popoutHeight: 600,
+    popoutX: null,
+    popoutY: null,
     alwaysOnTop: true,
     opacity: 0.95,
     rememberSize: true,
@@ -70,6 +74,8 @@ export function normalizeInstaNoteSettings(
             ? clamp(Math.round(rawH), 240, 1800)
             : DEFAULT_INSTA_NOTE_SETTINGS.popoutHeight,
         alwaysOnTop: data?.alwaysOnTop ?? DEFAULT_INSTA_NOTE_SETTINGS.alwaysOnTop,
+        popoutX: typeof data?.popoutX === "number" && Number.isFinite(data.popoutX) ? Math.round(data.popoutX) : null,
+        popoutY: typeof data?.popoutY === "number" && Number.isFinite(data.popoutY) ? Math.round(data.popoutY) : null,
         opacity: Number.isFinite(rawOpacity)
             ? clamp(Math.round(rawOpacity * 100) / 100, 0.3, 1)
             : DEFAULT_INSTA_NOTE_SETTINGS.opacity,
@@ -166,8 +172,8 @@ export class InstaNoteSettingsRenderer {
             );
 
         new Setting(containerEl)
-            .setName("Remember resized window dimensions")
-            .setDesc("Save width and height automatically whenever you freely resize the Insta Note popout.")
+            .setName("Remember window position and size")
+            .setDesc("Restore the last position and size when reopening Insta Note.")
             .addToggle((toggle) =>
                 toggle.setValue(cfg.rememberSize).onChange(async (value) => {
                     cfg.rememberSize = value;

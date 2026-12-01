@@ -1,17 +1,17 @@
 import {
     App,
-    MarkdownView,
     Notice,
     TFile,
     WorkspaceLeaf,
     moment,
     normalizePath,
 } from "obsidian";
-import { AssistantDotModule, focusMainObsidianWindow } from "../assistantDot/assistantDot";
+import { AssistantDotModule } from "../assistantDot/assistantDot";
 import { safeNoteTitle } from "../../utils/vaultPaths";
 import type { DotActivityState, DotQueueItem } from "../assistantDot/types";
 import { TranscribePipelineRunner } from "./pipeline";
 import { TranscriptReviewView } from "./reviewView";
+import { findMainNoteLeaf, openReviewInMainWindow } from "./mainWindowReview";
 import type { TranscribeSettings } from "./settings";
 import {
     CachedTranscriptPayload,
@@ -80,6 +80,7 @@ export class TranscribeModule {
     private readonly lastRetryAtByJobId = new Map<string, number>();
     private lastSubmitAt = 0;
     private isWorkerRunning = false;
+    private readonly openingReviewNotePaths = new Set<string>();
 
     constructor(plugin: TranscribePluginApi) {
         this.plugin = plugin;
@@ -492,26 +493,10 @@ export class TranscribeModule {
         job.unread = false;
         this.syncDotActivity();
 
-        focusMainObsidianWindow();
-
         const noteFile = await this.ensureSynthesisNote(job);
         job.notePath = noteFile.path;
 
-        const leftLeaf = this.plugin.app.workspace.getLeaf("tab");
-        await leftLeaf.openFile(noteFile, { active: true });
-        this.pairedLeavesByNotePath.set(noteFile.path, leftLeaf);
-
-        const rightLeaf = this.plugin.app.workspace.getLeaf("split", "vertical");
-        await rightLeaf.setViewState({
-            type: VIEW_TYPE_TRANSCRIPT_REVIEW,
-            active: false,
-            state: {
-                jobId: job.id,
-                cachePath: job.cachePath,
-                notePath: noteFile.path,
-            },
-        });
-        this.plugin.app.workspace.setActiveLeaf(leftLeaf, { focus: true });
+        await this.openMainWindowReview(noteFile, job.id, job.cachePath);
     }
 
 
@@ -548,34 +533,21 @@ export class TranscribeModule {
             return;
         }
 
-        // Skip if a TranscriptReviewView is already open for this exact note & cache.
-        for (const leaf of this.plugin.app.workspace.getLeavesOfType(VIEW_TYPE_TRANSCRIPT_REVIEW)) {
-            const st = leaf.view.getState() as { notePath?: string; cachePath?: string };
-            if (st.notePath === noteFile.path && st.cachePath === cachePath) {
-                return;
-            }
-        }
-
-        const leftLeaf = this.resolvePairedNoteLeaf(noteFile.path) ?? this.plugin.app.workspace.getMostRecentLeaf();
-        if (leftLeaf) {
-            this.pairedLeavesByNotePath.set(noteFile.path, leftLeaf);
-        }
-
-        const rightLeaf = this.plugin.app.workspace.getLeaf("split", "vertical");
-        await rightLeaf.setViewState({
-            type: VIEW_TYPE_TRANSCRIPT_REVIEW,
-            active: false,
-            state: {
-                jobId: jobId || `cached-${Date.now().toString(36)}`,
-                cachePath,
-                notePath: noteFile.path,
-            },
-        });
-        if (leftLeaf) {
-            this.plugin.app.workspace.setActiveLeaf(leftLeaf, { focus: true });
-        }
+        await this.openMainWindowReview(noteFile, jobId || `cached-${Date.now().toString(36)}`, cachePath, notifyIfMissing);
     }
 
+    private async openMainWindowReview(note: TFile, jobId: string, cachePath: string, focus = true): Promise<void> {
+        if (this.openingReviewNotePaths.has(note.path)) return;
+        this.openingReviewNotePaths.add(note.path);
+        try {
+            const leaf = await openReviewInMainWindow(this.plugin.app, note, {
+                jobId, cachePath, notePath: note.path,
+            }, focus);
+            this.pairedLeavesByNotePath.set(note.path, leaf);
+        } finally {
+            this.openingReviewNotePaths.delete(note.path);
+        }
+    }
     private async ensureSynthesisNote(job: TranscribeJob): Promise<TFile> {
         if (job.notePath) {
             const existing = this.plugin.app.vault.getAbstractFileByPath(job.notePath);
@@ -618,18 +590,10 @@ export class TranscribeModule {
     }
 
     private resolvePairedNoteLeaf(notePath: string): WorkspaceLeaf | null {
-        const cached = this.pairedLeavesByNotePath.get(notePath);
-        if (cached && cached.view instanceof MarkdownView && cached.view.file?.path === notePath) {
-            return cached;
-        }
-
-        for (const leaf of this.plugin.app.workspace.getLeavesOfType("markdown")) {
-            if (leaf.view instanceof MarkdownView && leaf.view.file?.path === notePath) {
-                this.pairedLeavesByNotePath.set(notePath, leaf);
-                return leaf;
-            }
-        }
-        return null;
+        const leaf = findMainNoteLeaf(this.plugin.app.workspace, notePath);
+        if (leaf) this.pairedLeavesByNotePath.set(notePath, leaf);
+        else this.pairedLeavesByNotePath.delete(notePath);
+        return leaf;
     }
 
     private async purgeJobCache(jobId: string, cachePath: string): Promise<void> {
