@@ -1,194 +1,343 @@
-import {
-    App,
-    Modal,
-} from "obsidian";
+import { App, Modal } from "obsidian";
+
+export type CrashRecoveryChoice = "keep-disk" | "restore-backup" | "cancel";
 
 export class PasswordModal extends Modal {
-    private title: string;
+	private titleText: string;
+	private submitText: string;
+	private descriptionText?: string;
+	private callback: (password: string) => Promise<boolean | string>;
+	private onCancelCallback?: () => void;
+	private submitted = false;
 
-    private submitText: string;
+	constructor(
+		app: App,
+		title: string,
+		submitText: string,
+		callback: (password: string) => Promise<boolean | string>,
+		options?: {
+			description?: string;
+			onCancel?: () => void;
+		},
+	) {
+		super(app);
+		this.titleText = title;
+		this.submitText = submitText;
+		this.callback = callback;
+		this.descriptionText = options?.description;
+		this.onCancelCallback = options?.onCancel;
+	}
 
-    private callback: (
-        password: string,
-    ) => Promise<boolean>;
+	onOpen(): void {
+		const { contentEl } = this;
+		contentEl.empty();
 
-    constructor(
-        app: App,
-        title: string,
-        submitText: string,
-        callback: (
-            password: string,
-        ) => Promise<boolean>,
-    ) {
-        super(app);
+		contentEl.createEl("h2", { text: this.titleText });
 
-        this.title = title;
-        this.submitText =
-            submitText;
-        this.callback =
-            callback;
-    }
+		if (this.descriptionText) {
+			contentEl.createEl("p", {
+				text: this.descriptionText,
+				cls: "setting-item-description",
+			});
+		}
 
-    onOpen(): void {
-        const {
-            contentEl,
-        } = this;
+		const form = contentEl.createEl("form");
+		const input = form.createEl("input", {
+			type: "password",
+			attr: {
+				placeholder: "Password",
+				autocomplete: "current-password",
+			},
+		});
+		input.setCssStyles({ width: "100%", marginBottom: "0.75rem" });
 
-        contentEl.empty();
+		const errorEl = form.createDiv({ cls: "mod-warning" });
+		errorEl.setCssStyles({ minHeight: "1.25rem", marginBottom: "0.75rem" });
 
-        contentEl.createEl(
-            "h2",
-            {
-                text: this.title,
-            },
-        );
+		const actionsEl = form.createDiv();
+		actionsEl.setCssStyles({ display: "flex", justifyContent: "flex-end", gap: "0.5rem" });
 
-        const input =
-            contentEl.createEl(
-                "input",
-                {
-                    type: "password",
-                },
-            ) as HTMLInputElement;
+		const cancelBtn = actionsEl.createEl("button", {
+			type: "button",
+			text: "Cancel",
+		});
+		cancelBtn.addEventListener("click", () => {
+			this.close();
+		});
 
-        input.style.width =
-            "100%";
+		const submitBtn = actionsEl.createEl("button", {
+			type: "submit",
+			text: this.submitText,
+			cls: "mod-cta",
+		});
 
-        const error =
-            contentEl.createDiv();
+		let busy = false;
 
-        const submit =
-            contentEl.createEl(
-                "button",
-                {
-                    text: this
-                        .submitText,
-                },
-            );
+		form.addEventListener("submit", (event) => {
+			event.preventDefault();
+			if (busy) {
+				return;
+			}
+			const password = input.value;
+			if (password.length === 0) {
+				errorEl.setText("Enter a password.");
+				input.focus();
+				return;
+			}
 
-        submit.onclick =
-            async () => {
-                const ok =
-                    await this.callback(
-                        input.value,
-                    );
+			busy = true;
+			submitBtn.disabled = true;
+			input.disabled = true;
+			errorEl.setText("");
 
-                if (ok) {
-                    this.close();
-                    return;
-                }
+			void (async () => {
+				try {
+					const result = await this.callback(password);
+					if (result === true) {
+						this.submitted = true;
+						this.close();
+						return;
+					}
+					errorEl.setText(typeof result === "string" ? result : "Invalid password.");
+				} catch (error) {
+					errorEl.setText(
+						error instanceof Error ? error.message : "Operation failed.",
+					);
+				} finally {
+					busy = false;
+					submitBtn.disabled = false;
+					input.disabled = false;
+					if (!this.submitted) {
+						input.focus();
+						input.select();
+					}
+				}
+			})();
+		});
 
-                error.setText(
-                    "Invalid password",
-                );
-            };
+		window.setTimeout(() => {
+			input.focus();
+		}, 0);
+	}
 
-        input.focus();
-    }
-
-    onClose(): void {
-        this.contentEl.empty();
-    }
+	onClose(): void {
+		this.contentEl.empty();
+		if (!this.submitted) {
+			this.onCancelCallback?.();
+		}
+	}
 }
 
-export class ResetPasswordModal extends Modal {
-    private callback: (
-        password: string,
-    ) => Promise<boolean>;
+export class SetPasswordModal extends Modal {
+	private titleText: string;
+	private submitLabel: string;
+	private callback: (password: string) => Promise<boolean | string>;
+	private onCancelCallback?: () => void;
+	private submitted = false;
 
-    constructor(
-        app: App,
-        callback: (
-            password: string,
-        ) => Promise<boolean>,
-    ) {
-        super(app);
+	constructor(
+		app: App,
+		title: string,
+		submitLabel: string,
+		callback: (password: string) => Promise<boolean | string>,
+		onCancel?: () => void,
+	) {
+		super(app);
+		this.titleText = title;
+		this.submitLabel = submitLabel;
+		this.callback = callback;
+		this.onCancelCallback = onCancel;
+	}
 
-        this.callback =
-            callback;
-    }
+	onOpen(): void {
+		const { contentEl } = this;
+		contentEl.empty();
 
-    onOpen(): void {
-        const {
-            contentEl,
-        } = this;
+		contentEl.createEl("h2", { text: this.titleText });
 
-        contentEl.empty();
+		const form = contentEl.createEl("form");
 
-        contentEl.createEl(
-            "h2",
-            {
-                text: "Reset Password",
-            },
-        );
+		const firstInput = form.createEl("input", {
+			type: "password",
+			attr: {
+				placeholder: "New password",
+				autocomplete: "new-password",
+			},
+		});
+		firstInput.setCssStyles({ width: "100%", marginBottom: "0.5rem" });
 
-        const p1 =
-            contentEl.createEl(
-                "input",
-                {
-                    type: "password",
-                },
-            ) as HTMLInputElement;
+		const confirmInput = form.createEl("input", {
+			type: "password",
+			attr: {
+				placeholder: "Confirm password",
+				autocomplete: "new-password",
+			},
+		});
+		confirmInput.setCssStyles({ width: "100%", marginBottom: "0.75rem" });
 
-        const p2 =
-            contentEl.createEl(
-                "input",
-                {
-                    type: "password",
-                },
-            ) as HTMLInputElement;
+		const errorEl = form.createDiv({ cls: "mod-warning" });
+		errorEl.setCssStyles({ minHeight: "1.25rem", marginBottom: "0.75rem" });
 
-        p1.placeholder =
-            "New password";
+		const actionsEl = form.createDiv();
+		actionsEl.setCssStyles({ display: "flex", justifyContent: "flex-end", gap: "0.5rem" });
 
-        p2.placeholder =
-            "Confirm password";
+		const cancelBtn = actionsEl.createEl("button", {
+			type: "button",
+			text: "Cancel",
+		});
+		cancelBtn.addEventListener("click", () => {
+			this.close();
+		});
 
-        const error =
-            contentEl.createDiv();
+		const submitBtn = actionsEl.createEl("button", {
+			type: "submit",
+			text: this.submitLabel,
+			cls: "mod-cta",
+		});
 
-        const save =
-            contentEl.createEl(
-                "button",
-                {
-                    text: "Save",
-                },
-            );
+		let busy = false;
 
-        save.onclick =
-            async () => {
-                if (
-                    p1.value !==
-                    p2.value
-                ) {
-                    error.setText(
-                        "Passwords do not match",
-                    );
-                    return;
-                }
+		form.addEventListener("submit", (event) => {
+			event.preventDefault();
+			if (busy) {
+				return;
+			}
 
-                if (
-                    p1.value.length <
-                    4
-                ) {
-                    error.setText(
-                        "Password too short",
-                    );
-                    return;
-                }
+			if (firstInput.value.length < 4) {
+				errorEl.setText("Password must be at least 4 characters.");
+				firstInput.focus();
+				return;
+			}
 
-                const ok =
-                    await this.callback(
-                        p1.value,
-                    );
+			if (firstInput.value !== confirmInput.value) {
+				errorEl.setText("Passwords do not match.");
+				confirmInput.focus();
+				return;
+			}
 
-                if (ok) {
-                    this.close();
-                }
-            };
-    }
+			busy = true;
+			submitBtn.disabled = true;
+			firstInput.disabled = true;
+			confirmInput.disabled = true;
+			errorEl.setText("");
 
-    onClose(): void {
-        this.contentEl.empty();
-    }
+			void (async () => {
+				try {
+					const result = await this.callback(firstInput.value);
+					if (result === true) {
+						this.submitted = true;
+						this.close();
+						return;
+					}
+					errorEl.setText(typeof result === "string" ? result : "Failed to save password.");
+				} catch (error) {
+					errorEl.setText(
+						error instanceof Error ? error.message : "Failed to save password.",
+					);
+				} finally {
+					busy = false;
+					submitBtn.disabled = false;
+					firstInput.disabled = false;
+					confirmInput.disabled = false;
+					if (!this.submitted) {
+						firstInput.focus();
+					}
+				}
+			})();
+		});
+
+		window.setTimeout(() => {
+			firstInput.focus();
+		}, 0);
+	}
+
+	onClose(): void {
+		this.contentEl.empty();
+		if (!this.submitted) {
+			this.onCancelCallback?.();
+		}
+	}
+}
+
+export class CrashRecoveryModal extends Modal {
+	private noteName: string;
+	private resolveChoice: (choice: CrashRecoveryChoice) => void;
+	private resolved = false;
+
+	constructor(
+		app: App,
+		noteName: string,
+		resolveChoice: (choice: CrashRecoveryChoice) => void,
+	) {
+		super(app);
+		this.noteName = noteName;
+		this.resolveChoice = resolveChoice;
+	}
+
+	onOpen(): void {
+		const { contentEl } = this;
+		contentEl.empty();
+
+		contentEl.createEl("h2", { text: "Recover encrypted note" });
+		contentEl.createEl("p", {
+			text: `"${this.noteName}" contains unencrypted text on disk that differs from the last encrypted backup. This can happen after an unexpected exit while the note was unlocked.`,
+		});
+		contentEl.createEl("p", {
+			text: "Choose which version to keep.",
+			cls: "setting-item-description",
+		});
+
+		const actionsEl = contentEl.createDiv();
+		actionsEl.setCssStyles({
+			display: "flex",
+			flexWrap: "wrap",
+			justifyContent: "flex-end",
+			gap: "0.5rem",
+			marginTop: "1rem",
+		});
+
+		const restoreBtn = actionsEl.createEl("button", {
+			type: "button",
+			text: "Restore last encrypted backup",
+		});
+		restoreBtn.addEventListener("click", () => {
+			this.finish("restore-backup");
+		});
+
+		const keepDiskBtn = actionsEl.createEl("button", {
+			type: "button",
+			text: "Keep newer disk text and re-encrypt",
+			cls: "mod-cta",
+		});
+		keepDiskBtn.addEventListener("click", () => {
+			this.finish("keep-disk");
+		});
+
+		window.setTimeout(() => {
+			keepDiskBtn.focus();
+		}, 0);
+	}
+
+	onClose(): void {
+		this.contentEl.empty();
+		if (!this.resolved) {
+			this.resolved = true;
+			this.resolveChoice("cancel");
+		}
+	}
+
+	private finish(choice: CrashRecoveryChoice): void {
+		if (this.resolved) {
+			return;
+		}
+		this.resolved = true;
+		this.resolveChoice(choice);
+		this.close();
+	}
+}
+
+export function promptCrashRecovery(app: App, noteName: string): Promise<CrashRecoveryChoice> {
+	return new Promise<CrashRecoveryChoice>((resolve) => {
+		new CrashRecoveryModal(app, noteName, resolve).open();
+	});
 }

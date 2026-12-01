@@ -1,294 +1,393 @@
-import { ButtonComponent, MarkdownView, Notice, Plugin, TFile } from "obsidian";
+import {
+	ButtonComponent,
+	EventRef,
+	MarkdownView,
+	Notice,
+	TFile,
+} from "obsidian";
+import type MyPlugin from "../../main";
 import { NoteController } from "./noteController";
-import MyPlugin from "main";
 
 export class PerNoteEncryptModule {
-    private static instance: PerNoteEncryptModule | null = null;
-    private plugin: MyPlugin;
-    private controller?: NoteController;
-    private headerHost?: HTMLElement;
-    private headerToken = 0;
-    private commandsRegistered = false;
-    private boundSyncHeader: () => void;
+	private static instance: PerNoteEncryptModule | null = null;
+	private plugin: MyPlugin;
+	private controller: NoteController | null = null;
+	private headerHosts = new Set<HTMLElement>();
+	private ribbonEl: HTMLElement | null = null;
+	private workspaceEventRefs: EventRef[] = [];
+	private commandsRegistered = false;
 
-    private constructor(plugin: MyPlugin) {
-        this.plugin = plugin;
-        this.boundSyncHeader = () => {
-            void this.syncHeaderButtons();
-        };
-    }
+	private constructor(plugin: MyPlugin) {
+		this.plugin = plugin;
+	}
 
-    public static getInstance(plugin: MyPlugin): PerNoteEncryptModule {
-        if (!PerNoteEncryptModule.instance) {
-            PerNoteEncryptModule.instance = new PerNoteEncryptModule(plugin);
-        }
-        return PerNoteEncryptModule.instance;
-    }
+	public static getInstance(plugin: MyPlugin): PerNoteEncryptModule {
+		if (!PerNoteEncryptModule.instance) {
+			PerNoteEncryptModule.instance = new PerNoteEncryptModule(plugin);
+		}
+		return PerNoteEncryptModule.instance;
+	}
 
-    async register(): Promise<void> {
-        // If already registered, destroy first to avoid duplicates
-        if (this.controller) {
-            this.destroy();
-        }
+	async register(): Promise<void> {
+		if (this.controller) {
+			this.destroy();
+		}
 
-        try {
-            this.controller = new NoteController(this.plugin);
-            await this.controller.initialize();
-            this.controller.registerMarkdownProcessor();
+		try {
+			const controller = new NoteController(this.plugin, () => {
+				this.syncAllHeaderButtons();
+			});
+			await controller.initialize();
+			this.controller = controller;
 
-            this.registerCommands();
-            this.registerHeaderButtonSync();
+			this.registerCommands();
+			this.registerRibbon();
+			this.registerWorkspaceEvents();
 
-            // Register editor context menu (fired every time, but our controller prevents duplicate dialogs)
-            this.plugin.registerEvent(
-                this.plugin.app.workspace.on("editor-menu", async (menu, _editor, view) => {
-                    try {
-                        const file = (view as any)?.file as TFile | null;
-                        if (!file) return;
+			this.plugin.app.workspace.onLayoutReady(() => {
+				this.syncAllHeaderButtons();
+			});
+		} catch (error) {
+			this.reportError("Per-note encryption failed to load", error);
+			throw error;
+		}
+	}
 
-                        const isEncrypted = await this.controller?.isNoteEncrypted(file.path);
-                        if (!isEncrypted) {
-                            menu.addItem((item) =>
-                                item
-                                    .setTitle("Encrypt Note")
-                                    .setIcon("lock")
-                                    .onClick(() => {
-                                        void this.controller?.promptEncrypt(file);
-                                    })
-                            );
-                            return;
-                        }
+	destroy(): void {
+		for (const ref of this.workspaceEventRefs) {
+			this.plugin.app.workspace.offref(ref);
+		}
+		this.workspaceEventRefs = [];
 
-                        const unlocked = this.controller?.isNoteUnlocked(file.path);
-                        if (unlocked) {
-                            menu.addItem((item) =>
-                                item
-                                    .setTitle("Lock Note")
-                                    .setIcon("lock")
-                                    .onClick(() => {
-                                        void this.controller?.lockNote(file);
-                                    })
-                            );
-                            menu.addItem((item) =>
-                                item
-                                    .setTitle("Reset Password")
-                                    .setIcon("settings")
-                                    .onClick(() => {
-                                        void this.controller?.resetPassword(file);
-                                    })
-                            );
-                        } else {
-                            menu.addItem((item) =>
-                                item
-                                    .setTitle("Unlock Note")
-                                    .setIcon("unlock")
-                                    .onClick(() => {
-                                        void this.controller?.promptUnlock(file);
-                                    })
-                            );
-                        }
-                    } catch (error) {
-                        this.reportError("Editor menu error", error);
-                    }
-                })
-            );
+		this.controller?.destroy();
+		this.controller = null;
 
-            new Notice("Per-note encryption module loaded");
-        } catch (error) {
-            this.reportError("Per-note encryption module failed to load", error);
-            throw error;
-        }
-    }
+		this.clearHeaderButtons();
 
-    destroy(): void {
-        // Destroy controller (removes event listeners, clears timers)
-        this.controller?.destroy();
-        this.controller = undefined;
+		this.ribbonEl?.remove();
+		this.ribbonEl = null;
 
-        // Remove header buttons from DOM
-        this.headerHost?.remove();
-        this.headerHost = undefined;
+		this.commandsRegistered = false;
+		PerNoteEncryptModule.instance = null;
+	}
 
-        // Unregister commands (Obsidian doesn't provide a direct API, but we can reset the flag)
-        this.commandsRegistered = false;
+	private reportError(message: string, error: unknown): void {
+		console.error(`[PerNoteEncrypt] ${message}:`, error);
+		new Notice(`${message}: ${error instanceof Error ? error.message : String(error)}`);
+	}
 
-        // Note: Markdown post-processor cannot be removed easily; but since we destroy the controller,
-        // any future calls will be harmless or will re-init cleanly.
-    }
+	private registerRibbon(): void {
+		this.ribbonEl?.remove();
+		this.ribbonEl = this.plugin.addRibbonIcon(
+			"lock",
+			"Per-note encryption",
+			() => {
+				void this.toggleCurrentNote();
+			},
+		);
+	}
 
-    private reportError(message: string, error: unknown): void {
-        console.error(message, error);
-        new Notice(`${message}: ${error}`);
-    }
+	private registerCommands(): void {
+		if (this.commandsRegistered) {
+			return;
+		}
+		this.commandsRegistered = true;
 
-    private registerCommands(): void {
-        if (this.commandsRegistered) return;
-        this.commandsRegistered = true;
+		this.plugin.addCommand({
+			id: "per-note-encrypt-current-note",
+			name: "Encrypt current note",
+			callback: () => {
+				this.encryptCurrentNote();
+			},
+		});
 
-        this.plugin.addCommand({
-            id: "per-note-encrypt-current-note",
-            name: "Encrypt current note",
-            callback: () => {
-                void this.encryptCurrentNote();
-            },
-        });
+		this.plugin.addCommand({
+			id: "per-note-unlock-current-note",
+			name: "Unlock current note",
+			callback: () => {
+				void this.unlockCurrentNote();
+			},
+		});
 
-        this.plugin.addCommand({
-            id: "per-note-unlock-current-note",
-            name: "Unlock current note",
-            callback: () => {
-                void this.unlockCurrentNote();
-            },
-        });
+		this.plugin.addCommand({
+			id: "per-note-lock-current-note",
+			name: "Lock current note",
+			callback: () => {
+				void this.lockCurrentNote();
+			},
+		});
 
-        this.plugin.addCommand({
-            id: "per-note-reset-current-note-password",
-            name: "Reset current note password",
-            callback: () => {
-                void this.resetCurrentNotePassword();
-            },
-        });
-    }
+		this.plugin.addCommand({
+			id: "per-note-reset-current-note-password",
+			name: "Reset current note password",
+			callback: () => {
+				void this.resetCurrentNotePassword();
+			},
+		});
 
-    private registerHeaderButtonSync(): void {
-        // Sync when active leaf changes or file opens
-        this.plugin.registerEvent(this.plugin.app.workspace.on("active-leaf-change", this.boundSyncHeader));
-        this.plugin.registerEvent(this.plugin.app.workspace.on("file-open", this.boundSyncHeader));
-        this.plugin.app.workspace.onLayoutReady(this.boundSyncHeader);
-    }
+		this.plugin.addCommand({
+			id: "per-note-remove-encryption-current-note",
+			name: "Remove encryption from current note",
+			callback: () => {
+				void this.removeEncryptionFromCurrentNote();
+			},
+		});
+	}
 
-    private getActiveMarkdownFile(): TFile | null {
-        const view = this.plugin.app.workspace.getActiveViewOfType(MarkdownView);
-        return view?.file ?? null;
-    }
+	private registerWorkspaceEvents(): void {
+		const syncHandler = (): void => {
+			this.syncAllHeaderButtons();
+		};
 
-    private async encryptCurrentNote(): Promise<void> {
-        try {
-            const file = this.getActiveMarkdownFile();
-            if (!file) {
-                new Notice("Open a note first");
-                return;
-            }
-            const encrypted = await this.controller?.isNoteEncrypted(file.path);
-            if (encrypted) {
-                new Notice("Note is already encrypted");
-                return;
-            }
-            await this.controller?.promptEncrypt(file);
-            await this.syncHeaderButtons();
-        } catch (error) {
-            this.reportError("Encrypt current note failed", error);
-        }
-    }
+		this.workspaceEventRefs.push(
+			this.plugin.app.workspace.on("active-leaf-change", syncHandler),
+			this.plugin.app.workspace.on("file-open", syncHandler),
+			this.plugin.app.workspace.on("layout-change", syncHandler),
+			this.plugin.app.workspace.on("editor-menu", (menu, _editor, info) => {
+				if (!this.controller) {
+					return;
+				}
+				const file = info.file;
+				if (!file) {
+					return;
+				}
 
-    private async unlockCurrentNote(): Promise<void> {
-        try {
-            const file = this.getActiveMarkdownFile();
-            if (!file) {
-                new Notice("Open a note first");
-                return;
-            }
-            const encrypted = await this.controller?.isNoteEncrypted(file.path);
-            if (!encrypted) {
-                new Notice("This note is not encrypted");
-                return;
-            }
-            await this.controller?.promptUnlock(file);
-            await this.syncHeaderButtons();
-        } catch (error) {
-            this.reportError("Unlock current note failed", error);
-        }
-    }
+				const isEncrypted = this.controller.isNoteEncryptedSync(file.path);
+				if (!isEncrypted) {
+					menu.addItem((item) =>
+						item
+							.setTitle("Encrypt note")
+							.setIcon("lock")
+							.onClick(() => {
+								this.controller?.promptEncrypt(file);
+							}),
+					);
+					return;
+				}
 
-    private async resetCurrentNotePassword(): Promise<void> {
-        try {
-            const file = this.getActiveMarkdownFile();
-            if (!file) {
-                new Notice("Open a note first");
-                return;
-            }
-            const encrypted = await this.controller?.isNoteEncrypted(file.path);
-            if (!encrypted) {
-                new Notice("This note is not encrypted");
-                return;
-            }
-            if (!this.controller?.isNoteUnlocked(file.path)) {
-                new Notice("Unlock the note before resetting the password");
-                return;
-            }
-            await this.controller?.resetPassword(file);
-            await this.syncHeaderButtons();
-        } catch (error) {
-            this.reportError("Reset current note password failed", error);
-        }
-    }
+				const unlocked = this.controller.isNoteUnlocked(file.path);
+				if (unlocked) {
+					menu.addItem((item) =>
+						item
+							.setTitle("Lock note")
+							.setIcon("lock")
+							.onClick(() => {
+								void this.controller?.lockNote(file);
+							}),
+					);
+					menu.addItem((item) =>
+						item
+							.setTitle("Reset password")
+							.setIcon("key-round")
+							.onClick(() => {
+								void this.controller?.resetPassword(file);
+							}),
+					);
+				} else {
+					menu.addItem((item) =>
+						item
+							.setTitle("Unlock note")
+							.setIcon("unlock")
+							.onClick(() => {
+								void this.controller?.promptUnlock(file);
+							}),
+					);
+				}
 
-    private async syncHeaderButtons(): Promise<void> {
-        try {
-            const view = this.plugin.app.workspace.getActiveViewOfType(MarkdownView);
-            const file = view?.file ?? null;
-            if (!view || !file || !view.containerEl) {
-                this.clearHeaderButtons();
-                return;
-            }
+				menu.addItem((item) =>
+					item
+						.setTitle("Remove encryption (decrypt to plain text)")
+						.setIcon("shield-off")
+						.onClick(() => {
+							void this.controller?.removeEncryption(file);
+						}),
+				);
+			}),
+		);
+	}
 
-            const header = view.containerEl.querySelector(".view-header") as HTMLElement | null;
-            const actions = header?.querySelector(".view-actions") as HTMLElement | null;
-            if (!header || !actions || !this.controller) {
-                this.clearHeaderButtons();
-                return;
-            }
+	private getActiveMarkdownFile(): TFile | null {
+		const view = this.plugin.app.workspace.getActiveViewOfType(MarkdownView);
+		return view?.file ?? null;
+	}
 
-            const token = ++this.headerToken;
-            const encrypted = await this.controller.isNoteEncrypted(file.path);
-            if (token !== this.headerToken) return;
+	private async toggleCurrentNote(): Promise<void> {
+		if (!this.controller) {
+			return;
+		}
+		const file = this.getActiveMarkdownFile();
+		if (!file) {
+			new Notice("Open a note first.");
+			return;
+		}
 
-            const unlocked = encrypted && this.controller.isNoteUnlocked(file.path);
-            this.renderHeaderButtons(actions, file, encrypted, unlocked);
-        } catch (error) {
-            this.reportError("Header buttons sync failed", error);
-        }
-    }
+		const encrypted = await this.controller.isNoteEncrypted(file.path);
+		if (!encrypted) {
+			this.controller.promptEncrypt(file);
+			return;
+		}
 
-    private clearHeaderButtons(): void {
-        this.headerHost?.remove();
-        this.headerHost = undefined;
-    }
+		if (this.controller.isNoteUnlocked(file.path)) {
+			await this.controller.lockNote(file);
+		} else {
+			await this.controller.promptUnlock(file);
+		}
+	}
 
-    private renderHeaderButtons(
-        actions: HTMLElement,
-        file: TFile,
-        encrypted: boolean,
-        unlocked: boolean
-    ): void {
-        // Remove previous host if any
-        this.headerHost?.remove();
+	private encryptCurrentNote(): void {
+		if (!this.controller) {
+			return;
+		}
+		const file = this.getActiveMarkdownFile();
+		if (!file) {
+			new Notice("Open a note first.");
+			return;
+		}
+		this.controller.promptEncrypt(file);
+	}
 
-        const host = document.createElement("div");
-        host.className = "wop-per-note-encrypt-header-actions";
+	private async unlockCurrentNote(): Promise<void> {
+		try {
+			if (!this.controller) {
+				return;
+			}
+			const file = this.getActiveMarkdownFile();
+			if (!file) {
+				new Notice("Open a note first.");
+				return;
+			}
+			await this.controller.promptUnlock(file);
+		} catch (error) {
+			this.reportError("Unlock current note failed", error);
+		}
+	}
 
-        const addButton = (icon: string, label: string, onClick: () => void) => {
-            new ButtonComponent(host).setIcon(icon).setTooltip(label).onClick(onClick);
-        };
+	private async lockCurrentNote(): Promise<void> {
+		try {
+			if (!this.controller) {
+				return;
+			}
+			const file = this.getActiveMarkdownFile();
+			if (!file) {
+				new Notice("Open a note first.");
+				return;
+			}
+			if (!this.controller.isNoteUnlocked(file.path)) {
+				new Notice("This note is not unlocked.");
+				return;
+			}
+			await this.controller.lockNote(file);
+		} catch (error) {
+			this.reportError("Lock current note failed", error);
+		}
+	}
 
-        if (!encrypted) {
-            addButton("lock", "Encrypt note", () => {
-                void this.controller?.promptEncrypt(file);
-            });
-        } else if (!unlocked) {
-            addButton("unlock", "Unlock note", () => {
-                void this.controller?.promptUnlock(file);
-            });
-        } else {
-            addButton("lock", "Lock note", () => {
-                void this.controller?.lockNote(file);
-            });
-            addButton("refresh-cw", "Reset password", () => {
-                void this.controller?.resetPassword(file);
-            });
-        }
+	private async resetCurrentNotePassword(): Promise<void> {
+		try {
+			if (!this.controller) {
+				return;
+			}
+			const file = this.getActiveMarkdownFile();
+			if (!file) {
+				new Notice("Open a note first.");
+				return;
+			}
+			await this.controller.resetPassword(file);
+		} catch (error) {
+			this.reportError("Reset current note password failed", error);
+		}
+	}
 
-        actions.appendChild(host);
-        this.headerHost = host;
-    }
+	private async removeEncryptionFromCurrentNote(): Promise<void> {
+		try {
+			if (!this.controller) {
+				return;
+			}
+			const file = this.getActiveMarkdownFile();
+			if (!file) {
+				new Notice("Open a note first.");
+				return;
+			}
+			await this.controller.removeEncryption(file);
+		} catch (error) {
+			this.reportError("Remove encryption failed", error);
+		}
+	}
+
+	private syncAllHeaderButtons(): void {
+		this.clearHeaderButtons();
+		if (!this.controller) {
+			return;
+		}
+
+		this.plugin.app.workspace.iterateAllLeaves((leaf) => {
+			if (!(leaf.view instanceof MarkdownView)) {
+				return;
+			}
+			const view = leaf.view;
+			const file = view.file;
+			if (!file) {
+				return;
+			}
+
+			const actions = view.containerEl.querySelector<HTMLElement>(
+				".view-header .view-actions",
+			);
+			if (!actions || !this.controller) {
+				return;
+			}
+
+			const encrypted = this.controller.isNoteEncryptedSync(file.path);
+			const unlocked = encrypted && this.controller.isNoteUnlocked(file.path);
+			this.renderHeaderButtons(actions, file, encrypted, unlocked);
+		});
+	}
+
+	private clearHeaderButtons(): void {
+		for (const host of this.headerHosts) {
+			host.remove();
+		}
+		this.headerHosts.clear();
+	}
+
+	private renderHeaderButtons(
+		actions: HTMLElement,
+		file: TFile,
+		encrypted: boolean,
+		unlocked: boolean,
+	): void {
+		const host = document.createElement("div");
+		host.className = "wop-per-note-encrypt-header-actions";
+		host.setCssStyles({ display: "inline-flex", alignItems: "center", gap: "2px" });
+
+		const addButton = (icon: string, label: string, onClick: () => void): void => {
+			new ButtonComponent(host).setIcon(icon).setTooltip(label).onClick(onClick);
+		};
+
+		if (!encrypted) {
+			addButton("lock", "Encrypt note", () => {
+				this.controller?.promptEncrypt(file);
+			});
+		} else if (!unlocked) {
+			addButton("unlock", "Unlock note", () => {
+				void this.controller?.promptUnlock(file);
+			});
+			addButton("shield-off", "Remove encryption (decrypt to plain text)", () => {
+				void this.controller?.removeEncryption(file);
+			});
+		} else {
+			addButton("lock", "Lock note", () => {
+				void this.controller?.lockNote(file);
+			});
+			addButton("key-round", "Reset password", () => {
+				void this.controller?.resetPassword(file);
+			});
+			addButton("shield-off", "Remove encryption (decrypt to plain text)", () => {
+				void this.controller?.removeEncryption(file);
+			});
+		}
+
+		actions.appendChild(host);
+		this.headerHosts.add(host);
+	}
 }

@@ -1,2 +1,2 @@
-// Minimal polyfill/alias for CryptoKey typing in environments
+// Minimal alias for CryptoKey typing across environments.
 export type CryptoKey = globalThis.CryptoKey;

@@ -11,6 +11,7 @@ import { normalizeAssistantDotSettings } from "./modules/assistantDot/settings";
 import { normalizeInstaNoteSettings } from "./modules/instaNote/settings";
 import { normalizeTranscribeSettings } from "./modules/transcribe/settings";
 import { normalizeHomepageSettings } from "./modules/homepage/settings";
+import { normalizePerNoteEncryptSettings } from "./modules/perNoteEncrypt/settings";
 
 export function normalizeSettings(value: unknown): MyPluginSettings {
     const data = mergeSettings(DEFAULT_SETTINGS, value);
@@ -26,5 +27,6 @@ export function normalizeSettings(value: unknown): MyPluginSettings {
         instaNote: normalizeInstaNoteSettings(data.instaNote),
         transcribe: normalizeTranscribeSettings(data.transcribe),
         homepage: normalizeHomepageSettings(data.homepage),
+        perNoteEncrypt: normalizePerNoteEncryptSettings(data.perNoteEncrypt),
     };
 }

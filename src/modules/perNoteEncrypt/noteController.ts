@@ -1,1409 +1,856 @@
-// import {
-//     App,
-//     MarkdownView,
-//     Notice,
-//     TFile,
-// } from "obsidian";
-
-// import {
-//     decryptPayload,
-//     encryptPayload,
-//     encryptWithExistingKey,
-//     reencryptPayload,
-//     sha256Hex,
-//     uuid,
-// } from "./crypto";
-
-// import {
-//     EncStore,
-// } from "./encStore";
-
-// import {
-//     buildPlaceholder,
-//     isPlaceholder,
-// } from "./placeholder";
-
-// import {
-//     PasswordModal,
-//     ResetPasswordModal,
-// } from "./passwordModal";
-
-// import {
-//     RuntimeStore,
-// } from "./runtime";
-// import { PerNoteEncryptModule } from "./perNoteEncrypt";
-// import { Plugin } from 'obsidian';
-// import MyPlugin from "main";
-
-
-// export class NoteController {
-
-//     private plugin: MyPlugin;
-//     private app: App;
-
-//     private store: EncStore;
-//     private runtime =
-//         new RuntimeStore();
-
-//     private internalWrite =
-//         new Set<string>();
-
-//     private activeFile:
-//         string | null = null;
-
-//     private markdownProcessorRegistered =
-//         false;
-
-//     private openUnlockDialogs =
-//         new Set<string>();
-
-//     constructor(
-//         plugin: MyPlugin
-//     ) {
-//         this.plugin = plugin;
-//         this.app = this.plugin.app;
-//         this.store =
-//             new EncStore(
-//                 this.app,
-//             );
-//     }
-
-//     // async initialize(): Promise<void> {
-//     //     await this.store.initialize();
-
-//     //     this.app.vault.on(
-//     //         "rename",
-//     //         async (
-//     //             file,
-//     //             oldPath,
-//     //         ) => {
-//     //             if (
-//     //                 !(file instanceof TFile)
-//     //             ) {
-//     //                 return;
-//     //             }
-
-//     //             await this.store.updatePath(
-//     //                 oldPath,
-//     //                 file.path,
-//     //             );
-//     //         },
-//     //     );
-
-//     //     this.app.workspace.on(
-//     //         "file-open",
-//     //         (
-//     //             file,
-//     //         ) => {
-//     //             void this.onFileOpen(
-//     //                 file as
-//     //                 | TFile
-//     //                 | null,
-//     //             );
-//     //         },
-//     //     );
-
-//     //     this.app.workspace.on(
-//     //         "editor-change",
-//     //         (
-//     //             editor,
-//     //         ) => {
-//     //             const view =
-//     //                 this.app.workspace.getActiveViewOfType(
-//     //                     MarkdownView,
-//     //                 );
-
-//     //             const file =
-//     //                 view?.file;
-
-//     //             if (
-//     //                 !file
-//     //             ) {
-//     //                 return;
-//     //             }
-
-//     //             if (
-//     //                 this.runtime.isUnlocked(
-//     //                     file.path,
-//     //                 )
-//     //             ) {
-//     //                 this.runtime.updateContent(
-//     //                     file.path,
-//     //                     editor.getValue(),
-//     //                 );
-//     //             }
-//     //         },
-//     //     );
-//     //     this.app.vault.on(
-//     //         "delete",
-//     //         (
-//     //             file,
-//     //         ) => {
-//     //             void this.onDelete(
-//     //                 file,
-//     //             );
-//     //         },
-//     //     );
-//     // }
-//     async initialize(): Promise<void> {
-//         await this.store.initialize();
-
-//         this.app.vault.on(
-//             "rename",
-//             async (
-//                 file,
-//                 oldPath,
-//             ) => {
-//                 if (
-//                     !(file instanceof TFile)
-//                 ) {
-//                     return;
-//                 }
-
-//                 await this.store.updatePath(
-//                     oldPath,
-//                     file.path,
-//                 );
-//             },
-//         );
-
-//         this.app.workspace.on(
-//             "file-open",
-//             (
-//                 file,
-//             ) => {
-//                 void this.onFileOpen(
-//                     file as
-//                     | TFile
-//                     | null,
-//                 );
-//             },
-//         );
-
-//         this.app.workspace.on(
-//             "editor-change",
-//             (
-//                 editor,
-//             ) => {
-//                 const view =
-//                     this.app.workspace.getActiveViewOfType(
-//                         MarkdownView,
-//                     );
-
-//                 const file =
-//                     view?.file;
-
-//                 if (!file) {
-//                     return;
-//                 }
-
-//                 if (
-//                     !this.runtime.isUnlocked(
-//                         file.path,
-//                     )
-//                 ) {
-//                     return;
-//                 }
-
-//                 this.runtime.updateContent(
-//                     file.path,
-//                     editor.getValue(),
-//                 );
-//             },
-//         );
-
-//         this.app.vault.on(
-//             "delete",
-//             (
-//                 file,
-//             ) => {
-//                 void this.onDelete(
-//                     file,
-//                 );
-//             },
-//         );
-//     }
-//     private async onFileOpen(
-//         file: TFile | null,
-//     ): Promise<void> {
-//         if (!file) {
-//             return;
-//         }
-
-//         if (
-//             this.activeFile &&
-//             this.activeFile !==
-//             file.path
-//         ) {
-//             const previous =
-//                 this.app.vault.getAbstractFileByPath(
-//                     this.activeFile,
-//                 );
-
-//             if (
-//                 previous instanceof TFile
-//             ) {
-//                 await this.forceLock(
-//                     previous,
-//                 );
-//             }
-//         }
-
-//         this.activeFile =
-//             file.path;
-
-//         const entry =
-//             await this.store.findByPath(
-//                 file.path,
-//             );
-
-//         if (!entry) {
-//             return;
-//         }
-
-//         const payload =
-//             await this.store.loadPayload(
-//                 entry.id,
-//             );
-
-//         if (!payload) {
-//             return;
-//         }
-
-//         const content =
-//             await this.app.vault.cachedRead(
-//                 file,
-//             );
-
-//         if (
-//             !isPlaceholder(
-//                 content,
-//             )
-//         ) {
-//             await this.forceLock(
-//                 file,
-//             );
-//         }
-
-//         this.showUnlockDialog(
-//             file,
-//             entry.id,
-//         );
-//     }
-
-//     private showUnlockDialog(
-//         file: TFile,
-//         id: string,
-//     ): void {
-
-//         if (
-//             this.openUnlockDialogs.has(
-//                 file.path,
-//             )
-//         ) {
-//             return;
-//         }
-
-//         this.openUnlockDialogs.add(
-//             file.path,
-//         );
-
-//         const modal =
-//             new PasswordModal(
-//                 this.app,
-//                 "Unlock Note",
-//                 "Unlock",
-//                 async (
-//                     password,
-//                 ) => {
-//                     return this.unlockNote(
-//                         file,
-//                         id,
-//                         password,
-//                     );
-//                 },
-//             );
-
-//         const originalClose =
-//             modal.onClose?.bind(
-//                 modal,
-//             );
-
-//         modal.onClose =
-//             () => {
-
-//                 this.openUnlockDialogs.delete(
-//                     file.path,
-//                 );
-
-//                 if (
-//                     originalClose
-//                 ) {
-//                     originalClose();
-//                 }
-//             };
-
-//         modal.open();
-//     }
-//     private async unlockNote(
-//         file: TFile,
-//         id: string,
-//         password: string,
-//     ): Promise<boolean> {
-//         try {
-//             const payload =
-//                 await this.store.loadPayload(
-//                     id,
-//                 );
-
-//             if (!payload) {
-//                 return false;
-//             }
-
-//             const result =
-//                 await decryptPayload(
-//                     payload,
-//                     password,
-//                 );
-
-//             // this.internalWrite.add(
-//             //     file.path,
-//             // );
-
-//             // await this.app.vault.modify(
-//             //     file,
-//             //     result.plaintext,
-//             // );
-
-//             // this.runtime.markUnlocked(
-//             //     file.path,
-//             //     id,
-//             //     result.plaintext,
-//             //     result.cryptoKey,
-//             // );
-//             this.runtime.markUnlocked(
-//                 file.path,
-//                 id,
-//                 result.plaintext,
-//                 result.cryptoKey,
-//             );
-
-//             this.internalWrite.add(
-//                 file.path,
-//             );
-
-//             try {
-
-//                 await this.app.vault.modify(
-//                     file,
-//                     result.plaintext,
-//                 );
-
-//             } finally {
-
-//                 queueMicrotask(
-//                     () => {
-//                         this.internalWrite.delete(
-//                             file.path,
-//                         );
-//                     },
-//                 );
-//             }
-
-//             new Notice(
-//                 "Note unlocked",
-//             );
-
-//             this.runtime.scheduleAutoLock(
-//                 file.path,
-//                 () => {
-//                     void this.autoLock(
-//                         file,
-//                     );
-//                 },
-//             );
-
-//             return true;
-//         } catch (e) {
-//             console.error(e);
-
-//             return false;
-//         }
-//     }
-
-//     async createEncryptedNote(
-//         file: TFile,
-//         password: string,
-//     ): Promise<void> {
-//         const plaintext =
-//             await this.app.vault.read(
-//                 file,
-//             );
-
-//         const id =
-//             crypto.randomUUID();
-
-//         const result =
-//             await encryptPayload(
-//                 id,
-//                 plaintext,
-//                 password,
-//             );
-
-//         await this.store.register(
-//             file.path,
-//             id,
-//         );
-
-//         await this.store.savePayload(
-//             result.payload,
-//         );
-
-//         this.internalWrite.add(
-//             file.path,
-//         );
-
-//         try {
-
-//             await this.app.vault.modify(
-//                 file,
-//                 buildPlaceholder(
-//                     result.payload.updatedAt,
-//                 ),
-//             );
-
-//         } finally {
-
-//             queueMicrotask(
-//                 () => {
-//                     this.internalWrite.delete(
-//                         file.path,
-//                     );
-//                 },
-//             );
-//         }
-
-
-//         this.runtime.markLocked(
-//             file.path,
-//         );
-
-//         new Notice(
-//             "Note encrypted",
-//         );
-//     }
-
-//     async lockNote(
-//         file: TFile,
-//     ): Promise<void> {
-//         const state =
-//             this.runtime.get(
-//                 file.path,
-//             );
-
-//         if (
-//             state.locked
-//         ) {
-//             return;
-//         }
-
-//         if (
-//             !state.plaintext
-//         ) {
-//             return;
-//         }
-
-//         const payload =
-//             await this.store.loadPayload(
-//                 state.id,
-//             );
-
-//         if (!payload) {
-//             throw new Error(
-//                 "Payload missing",
-//             );
-//         }
-
-//         const hash =
-//             await sha256Hex(
-//                 state.plaintext,
-//             );
-
-//         if (
-//             hash !==
-//             payload.plaintextHash
-//         ) {
-//             // const result =
-//             //     await encryptPayload(
-//             //         state.id,
-//             //         state.plaintext,
-//             //         "__RUNTIME__",
-//             //         payload.createdAt,
-//             //     );
-
-//             // result.payload.salt =
-//             //     payload.salt;
-
-//             // result.payload.verifier =
-//             //     payload.verifier;
-
-//             // await this.store.savePayload(
-//             //     result.payload,
-//             // );
-//             const payload =
-//                 await this.store.loadPayload(
-//                     state.id,
-//                 );
-
-//             if (!payload) {
-//                 throw new Error(
-//                     "Payload missing",
-//                 );
-//             }
-
-//             const updated =
-//                 await encryptWithExistingKey(
-//                     state.plaintext,
-//                     state.cryptoKey!,
-//                     payload,
-//                 );
-
-//             await this.store.savePayload(
-//                 updated,
-//             );
-//         }
-
-//         this.internalWrite.add(
-//             file.path,
-//         );
-
-//         try {
-
-//             await this.app.vault.modify(
-//                 file,
-//                 buildPlaceholder(
-//                     new Date().toISOString(),
-//                 ),
-//             );
-
-//         } finally {
-
-//             queueMicrotask(
-//                 () => {
-//                     this.internalWrite.delete(
-//                         file.path,
-//                     );
-//                 },
-//             );
-//         }
-
-//         this.runtime.markLocked(
-//             file.path,
-//         );
-
-//         new Notice(
-//             "Note locked",
-//         );
-//     }
-
-//     private async autoLock(
-//         file: TFile,
-//     ): Promise<void> {
-//         const state =
-//             this.runtime.get(
-//                 file.path,
-//             );
-
-//         if (
-//             state.locked
-//         ) {
-//             return;
-//         }
-
-//         const last =
-//             state.lastActivity ??
-//             0;
-
-//         const age =
-//             Date.now() -
-//             last;
-
-//         if (
-//             age <
-//             10000
-//         ) {
-//             this.runtime.scheduleAutoLock(
-//                 file.path,
-//                 () => {
-//                     void this.autoLock(
-//                         file,
-//                     );
-//                 },
-//             );
-
-//             return;
-//         }
-
-//         await this.lockNote(
-//             file,
-//         );
-//     }
-
-//     async forceLock(
-//         file: TFile,
-//     ): Promise<void> {
-//         if (
-//             !this.runtime.isUnlocked(
-//                 file.path,
-//             )
-//         ) {
-//             return;
-//         }
-
-//         await this.lockNote(
-//             file,
-//         );
-//     }
-
-//     async lockAll(): Promise<void> {
-//         const unlocked =
-//             this.runtime.getAllUnlocked();
-
-//         for (const path of unlocked) {
-//             const file =
-//                 this.app.vault.getAbstractFileByPath(
-//                     path,
-//                 );
-
-//             if (
-//                 file instanceof TFile
-//             ) {
-//                 await this.lockNote(
-//                     file,
-//                 );
-//             }
-//         }
-//     }
-
-//     async resetPassword(
-//         file: TFile,
-//     ): Promise<void> {
-//         const state =
-//             this.runtime.get(
-//                 file.path,
-//             );
-
-//         if (
-//             state.locked
-//         ) {
-//             new Notice(
-//                 "Unlock note first",
-//             );
-
-//             return;
-//         }
-
-//         const payload =
-//             await this.store.loadPayload(
-//                 state.id,
-//             );
-
-//         if (!payload) {
-//             return;
-//         }
-
-//         new ResetPasswordModal(
-//             this.app,
-//             async (
-//                 newPassword,
-//             ) => {
-//                 try {
-//                     const result =
-//                         await reencryptPayload(
-//                             payload,
-//                             state.plaintext ??
-//                             "",
-//                             newPassword,
-//                         );
-
-//                     await this.store.savePayload(
-//                         result.payload,
-//                     );
-
-//                     state.cryptoKey =
-//                         result.cryptoKey;
-
-//                     new Notice(
-//                         "Password updated",
-//                     );
-
-//                     return true;
-//                 } catch (
-//                 e
-//                 ) {
-//                     console.error(
-//                         e,
-//                     );
-
-//                     return false;
-//                 }
-//             },
-//         ).open();
-//     }
-
-//     async promptEncrypt(
-//         file: TFile,
-//     ): Promise<void> {
-//         new ResetPasswordModal(
-//             this.app,
-//             async (
-//                 password,
-//             ) => {
-//                 await this.createEncryptedNote(
-//                     file,
-//                     password,
-//                 );
-
-//                 return true;
-//             },
-//         ).open();
-//     }
-
-//     // Public API for UI integrations
-//     public async promptUnlock(file: TFile): Promise<void> {
-//         const entry = await this.store.findByPath(file.path);
-
-//         if (!entry) {
-//             return;
-//         }
-
-//         this.showUnlockDialog(file, entry.id);
-//     }
-
-//     public async isNoteEncrypted(path: string): Promise<boolean> {
-//         const entry = await this.store.findByPath(path);
-
-//         return !!entry;
-//     }
-
-//     public isNoteUnlocked(path: string): boolean {
-//         return this.runtime.isUnlocked(path);
-//     }
-//     registerMarkdownProcessor(): void {
-
-//         if (
-//             this.markdownProcessorRegistered
-//         ) {
-//             return;
-//         }
-
-//         this.markdownProcessorRegistered =
-//             true;
-
-//         this.plugin.registerMarkdownPostProcessor(
-//             async (
-//                 element: HTMLElement,
-//                 context: any,
-//             ) => {
-
-//                 const file =
-//                     this.app.vault.getAbstractFileByPath(
-//                         context.sourcePath,
-//                     );
-
-//                 if (
-//                     !(file instanceof TFile)
-//                 ) {
-//                     return;
-//                 }
-
-//                 if (
-//                     element.querySelector(
-//                         ".wop-buttons",
-//                     )
-//                 ) {
-//                     return;
-//                 }
-
-//                 const entry =
-//                     await this.store.findByPath(
-//                         file.path,
-//                     );
-
-//                 const wrap =
-//                     document.createElement(
-//                         "div",
-//                     );
-
-//                 wrap.className =
-//                     "wop-buttons";
-
-//                 if (!entry) {
-
-//                     const encrypt =
-//                         document.createElement(
-//                             "button",
-//                         );
-
-//                     encrypt.textContent =
-//                         "Encrypt Note";
-
-//                     encrypt.onclick =
-//                         () => {
-//                             void this.promptEncrypt(
-//                                 file,
-//                             );
-//                         };
-
-//                     wrap.appendChild(
-//                         encrypt,
-//                     );
-
-//                     element.prepend(
-//                         wrap,
-//                     );
-
-//                     return;
-//                 }
-
-//                 const text =
-//                     element.textContent ??
-//                     "";
-
-//                 if (
-//                     !text.includes(
-//                         "Encrypted Note",
-//                     )
-//                 ) {
-//                     return;
-//                 }
-
-//                 const state =
-//                     this.runtime.get(
-//                         file.path,
-//                     );
-
-//                 if (
-//                     state.locked
-//                 ) {
-
-//                     const unlock =
-//                         document.createElement(
-//                             "button",
-//                         );
-
-//                     unlock.textContent =
-//                         "Unlock";
-
-//                     unlock.onclick =
-//                         () => {
-//                             void this.openUnlock(
-//                                 file,
-//                             );
-//                         };
-
-//                     wrap.appendChild(
-//                         unlock,
-//                     );
-
-//                 } else {
-
-//                     const lock =
-//                         document.createElement(
-//                             "button",
-//                         );
-
-//                     lock.textContent =
-//                         "Lock";
-
-//                     lock.onclick =
-//                         () => {
-//                             void this.lockNote(
-//                                 file,
-//                             );
-//                         };
-
-//                     wrap.appendChild(
-//                         lock,
-//                     );
-
-//                     const reset =
-//                         document.createElement(
-//                             "button",
-//                         );
-
-//                     reset.textContent =
-//                         "Reset Password";
-
-//                     reset.onclick =
-//                         () => {
-//                             void this.resetPassword(
-//                                 file,
-//                             );
-//                         };
-
-//                     wrap.appendChild(
-//                         reset,
-//                     );
-//                 }
-
-//                 element.prepend(
-//                     wrap,
-//                 );
-//             },
-//         );
-//     }
-//     private async openUnlock(
-//         file: TFile,
-//     ): Promise<void> {
-//         const entry =
-//             await this.store.findByPath(
-//                 file.path,
-//             );
-
-//         if (!entry) {
-//             return;
-//         }
-
-//         this.showUnlockDialog(
-//             file,
-//             entry.id,
-//         );
-//     }
-
-//     private async onDelete(
-//         file: unknown,
-//     ): Promise<void> {
-//         if (
-//             !(file instanceof TFile)
-//         ) {
-//             return;
-//         }
-
-//         const entry =
-//             await this.store.findByPath(
-//                 file.path,
-//             );
-
-//         if (!entry) {
-//             return;
-//         }
-
-//         await this.store.deletePayload(
-//             entry.id,
-//         );
-
-//         await this.store.unregister(
-//             file.path,
-//         );
-
-//         this.runtime.remove(
-//             file.path,
-//         );
-//     }
-//     private isInternalWrite(
-//         path: string,
-//     ): boolean {
-//         return this.internalWrite.has(
-//             path,
-//         );
-//     }
-// }
 import {
-    App,
-    MarkdownView,
-    Notice,
-    TFile,
-    Editor,
+	App,
+	Editor,
+	EventRef,
+	MarkdownFileInfo,
+	MarkdownView,
+	Notice,
+	TAbstractFile,
+	TFile,
 } from "obsidian";
+import type MyPlugin from "../../main";
 
 import {
-    decryptPayload,
-    encryptPayload,
-    encryptWithExistingKey,
-    reencryptPayload,
-    sha256Hex,
+	decryptPayload,
+	encryptPayload,
+	encryptWithExistingKey,
+	reencryptPayload,
+	uuid,
 } from "./crypto";
-
 import { EncStore } from "./encStore";
-import { buildPlaceholder, PLACEHOLDER_MARKER } from "./placeholder";
-import { PasswordModal, ResetPasswordModal } from "./passwordModal";
+import {
+	PasswordModal,
+	SetPasswordModal,
+	promptCrashRecovery,
+} from "./passwordModal";
+import { buildPlaceholder, isMarkdown, isPlaceholder } from "./placeholder";
 import { RuntimeStore } from "./runtime";
-import MyPlugin from "main";
+import {
+	normalizePerNoteEncryptSettings,
+	type PerNoteEncryptSettings,
+} from "./settings";
+import type { CryptoKey } from "./polyfill";
+import type { EncPayload, PayloadSource } from "./types";
+
+interface PluginWithOptionalEncryptSettings {
+	settings?: {
+		perNoteEncrypt?: Partial<PerNoteEncryptSettings>;
+	};
+}
+
+interface VerifiedDecryption {
+	plaintext: string;
+	cryptoKey: CryptoKey;
+	payload: EncPayload;
+	source: PayloadSource;
+}
 
 export class NoteController {
-    private plugin: MyPlugin;
-    private app: App;
-    private store: EncStore;
-    private runtime = new RuntimeStore();
+	private plugin: MyPlugin;
+	private app: App;
+	private store: EncStore;
+	private runtime = new RuntimeStore();
+	private onStateChange?: () => void;
 
-    // Tracks files that we are currently writing (to ignore editor-change events)
-    private internalWrite = new Set<string>();
+	private internalWrite = new Set<string>();
+	private pathQueues = new Map<string, Promise<unknown>>();
+	private activeFile: string | null = null;
+	private openToken = 0;
+	private openDialogs = new Set<string>();
 
-    // Guards against concurrent lock/unlock operations per file
-    private pendingOps = new Map<string, Promise<void>>();
+	private vaultEventRefs: EventRef[] = [];
+	private workspaceEventRefs: EventRef[] = [];
 
-    // Currently active file path
-    private activeFile: string | null = null;
+	constructor(plugin: MyPlugin, onStateChange?: () => void) {
+		this.plugin = plugin;
+		this.app = plugin.app;
+		this.store = new EncStore(this.app);
+		this.onStateChange = onStateChange;
+	}
 
-    // Prevent double registration of the markdown post-processor
-    private markdownProcessorRegistered = false;
+	private getSettings(): PerNoteEncryptSettings {
+		const raw = (this.plugin as unknown as PluginWithOptionalEncryptSettings).settings
+			?.perNoteEncrypt;
+		return normalizePerNoteEncryptSettings(raw);
+	}
 
-    // Ensure only one unlock dialog per file is shown
-    private openUnlockDialogs = new Set<string>();
+	private getAutoLockMs(): number {
+		return this.getSettings().autoLockMinutes * 60 * 1000;
+	}
 
-    // Bound event handlers for clean removal
-    private boundRenameHandler: (file: TFile, oldPath: string) => Promise<void>;
-    private boundDeleteHandler: (file: TFile) => Promise<void>;
-    private boundFileOpenHandler: (file: TFile | null) => void;
-    private boundEditorChangeHandler: (editor: Editor) => void;
+	private getFastSyncMs(): number {
+		return this.getSettings().fastSyncSeconds * 1000;
+	}
 
-    constructor(plugin: MyPlugin) {
-        this.plugin = plugin;
-        this.app = this.plugin.app;
-        this.store = new EncStore(this.app);
+	private getSafeBackupMs(): number {
+		return this.getSettings().safeBackupSeconds * 1000;
+	}
 
-        // Bind methods to keep consistent `this` for event removal
-        this.boundRenameHandler = async (file, oldPath) => {
-            if (file instanceof TFile) {
-                await this.store.updatePath(oldPath, file.path);
-            }
-        };
-        this.boundDeleteHandler = async (file) => {
-            if (file instanceof TFile) {
-                await this.onDelete(file);
-            }
-        };
-        this.boundFileOpenHandler = (file) => {
-            void this.onFileOpen(file as TFile | null);
-        };
-        this.boundEditorChangeHandler = (editor) => {
-            const view = this.app.workspace.getActiveViewOfType(MarkdownView);
-            const file = view?.file;
-            if (!file) return;
+	private notifyStateChange(): void {
+		this.onStateChange?.();
+	}
 
-            // Ignore changes triggered by our own writes
-            if (this.internalWrite.has(file.path)) return;
+	// ---------- Per-path self-recovering serializer ----------
 
-            if (this.runtime.isUnlocked(file.path)) {
-                this.runtime.updateContent(file.path, editor.getValue());
-            }
-        };
-    }
+	private runSerialized<T>(notePath: string, fn: () => Promise<T>): Promise<T> {
+		const previous = this.pathQueues.get(notePath) ?? Promise.resolve();
+		const next = previous
+			.catch(() => undefined)
+			.then(() => fn());
 
-    async initialize(): Promise<void> {
-        await this.store.initialize();
+		const tail = next.then(
+			() => undefined,
+			() => undefined,
+		);
+		this.pathQueues.set(notePath, tail);
 
-        // Register vault and workspace events
-        this.app.vault.on("rename", this.boundRenameHandler);
-        this.app.vault.on("delete", this.boundDeleteHandler);
-        this.app.workspace.on("file-open", this.boundFileOpenHandler);
-        this.app.workspace.on("editor-change", this.boundEditorChangeHandler);
-    }
+		void tail.finally(() => {
+			if (this.pathQueues.get(notePath) === tail) {
+				this.pathQueues.delete(notePath);
+			}
+		});
 
-    destroy(): void {
-        // Remove all event listeners
-        this.app.vault.off("rename", this.boundRenameHandler);
-        this.app.vault.off("delete", this.boundDeleteHandler);
-        this.app.workspace.off("file-open", this.boundFileOpenHandler);
-        this.app.workspace.off("editor-change", this.boundEditorChangeHandler);
+		return next;
+	}
 
-        // Clear all pending auto-lock timers
-        for (const path of this.runtime.getAllUnlocked()) {
-            const state = this.runtime.get(path);
-            if (state.pendingTimer) {
-                clearTimeout(state.pendingTimer);
-            }
-        }
+	// ---------- Lifecycle ----------
 
-        // Clear runtime data
-        this.runtime.clearAll();
-        this.internalWrite.clear();
-        this.openUnlockDialogs.clear();
-        this.pendingOps.clear();
-        this.activeFile = null;
-        this.markdownProcessorRegistered = false;
-    }
+	async initialize(): Promise<void> {
+		await this.store.initialize();
 
-    // ---------- Public API ----------
-    async isNoteEncrypted(path: string): Promise<boolean> {
-        const entry = await this.store.findByPath(path);
-        return !!entry;
-    }
+		this.vaultEventRefs.push(
+			this.app.vault.on("rename", (file: TAbstractFile, oldPath: string) => {
+				if (file instanceof TFile) {
+					void this.onRename(file, oldPath);
+				}
+			}),
+			this.app.vault.on("delete", (file: TAbstractFile) => {
+				if (file instanceof TFile) {
+					void this.onDelete(file);
+				}
+			}),
+		);
 
-    isNoteUnlocked(path: string): boolean {
-        return this.runtime.isUnlocked(path);
-    }
+		this.workspaceEventRefs.push(
+			this.app.workspace.on("file-open", (file: TFile | null) => {
+				void this.onFileOpen(file);
+			}),
+			this.app.workspace.on(
+				"editor-change",
+				(editor: Editor, info: MarkdownView | MarkdownFileInfo) => {
+					this.onEditorChange(editor, info);
+				},
+			),
+			this.app.workspace.on("quit", (tasks) => {
+				tasks.addPromise(this.lockAll());
+			}),
+		);
+	}
 
-    async promptEncrypt(file: TFile): Promise<void> {
-        new ResetPasswordModal(this.app, async (password) => {
-            await this.createEncryptedNote(file, password);
-            return true;
-        }).open();
-    }
+	destroy(): void {
+		// Flush and lock any unlocked notes (best-effort on unload).
+		const unlockedPaths = this.runtime.getAllUnlocked();
+		if (unlockedPaths.length > 0) {
+			void this.lockAll();
+		}
 
-    async promptUnlock(file: TFile): Promise<void> {
-        const entry = await this.store.findByPath(file.path);
-        if (!entry) return;
-        this.showUnlockDialog(file, entry.id);
-    }
+		for (const ref of this.vaultEventRefs) {
+			this.app.vault.offref(ref);
+		}
+		this.vaultEventRefs = [];
 
-    async lockNote(file: TFile): Promise<void> {
-        // Serialise operations per file to avoid races
-        const existing = this.pendingOps.get(file.path);
-        const op = (async () => {
-            if (existing) await existing;
-            await this.lockNoteInternal(file);
-        })();
-        this.pendingOps.set(file.path, op);
-        await op;
-        this.pendingOps.delete(file.path);
-    }
+		for (const ref of this.workspaceEventRefs) {
+			this.app.workspace.offref(ref);
+		}
+		this.workspaceEventRefs = [];
 
-    async resetPassword(file: TFile): Promise<void> {
-        const state = this.runtime.get(file.path);
-        if (state.locked) {
-            new Notice("Unlock note first");
-            return;
-        }
+		this.runtime.clearAll();
+		this.internalWrite.clear();
+		this.openDialogs.clear();
+		this.activeFile = null;
+	}
 
-        const payload = await this.store.loadPayload(state.id);
-        if (!payload) return;
+	// ---------- Query API ----------
 
-        new ResetPasswordModal(this.app, async (newPassword) => {
-            try {
-                const result = await reencryptPayload(
-                    payload,
-                    state.plaintext ?? "",
-                    newPassword
-                );
-                await this.store.savePayload(result.payload);
-                state.cryptoKey = result.cryptoKey;
-                new Notice("Password updated");
-                return true;
-            } catch (e) {
-                console.error(e);
-                return false;
-            }
-        }).open();
-    }
+	isNoteEncryptedSync(notePath: string): boolean {
+		return this.store.findByPathSync(notePath) !== null;
+	}
 
-    async lockAll(): Promise<void> {
-        const unlocked = this.runtime.getAllUnlocked();
-        for (const path of unlocked) {
-            const file = this.app.vault.getAbstractFileByPath(path);
-            if (file instanceof TFile) {
-                await this.lockNote(file);
-            }
-        }
-    }
+	async isNoteEncrypted(notePath: string): Promise<boolean> {
+		const entry = await this.store.findByPath(notePath);
+		return entry !== null;
+	}
 
-    // ---------- Markdown post-processor ----------
-    registerMarkdownProcessor(): void {
-        if (this.markdownProcessorRegistered) return;
-        this.markdownProcessorRegistered = true;
+	isNoteUnlocked(notePath: string): boolean {
+		return this.runtime.isUnlocked(notePath);
+	}
 
-        this.plugin.registerMarkdownPostProcessor(async (element: HTMLElement, context: any) => {
-            const file = this.app.vault.getAbstractFileByPath(context.sourcePath);
-            if (!(file instanceof TFile)) return;
+	// ---------- User actions ----------
 
-            // Avoid duplicate button containers
-            if (element.querySelector(".wop-buttons")) return;
+	promptEncrypt(file: TFile): void {
+		if (!isMarkdown(file)) {
+			new Notice("Only Markdown notes can be encrypted.");
+			return;
+		}
+		if (this.store.findByPathSync(file.path) !== null) {
+			new Notice("This note is already encrypted.");
+			return;
+		}
+		if (this.openDialogs.has(file.path)) {
+			return;
+		}
 
-            const entry = await this.store.findByPath(file.path);
-            const wrap = document.createElement("div");
-            wrap.className = "wop-buttons";
+		this.openDialogs.add(file.path);
+		const modal = new SetPasswordModal(
+			this.app,
+			"Encrypt note",
+			"Encrypt",
+			async (password) => {
+				try {
+					await this.createEncryptedNote(file, password);
+					return true;
+				} catch (error) {
+					return error instanceof Error ? error.message : "Failed to encrypt note.";
+				}
+			},
+		);
 
-            if (!entry) {
-                // Not encrypted – show Encrypt button
-                const encryptBtn = document.createElement("button");
-                encryptBtn.textContent = "Encrypt Note";
-                encryptBtn.onclick = () => void this.promptEncrypt(file);
-                wrap.appendChild(encryptBtn);
-                element.prepend(wrap);
-                return;
-            }
+		const originalClose = modal.onClose.bind(modal);
+		modal.onClose = () => {
+			this.openDialogs.delete(file.path);
+			originalClose();
+		};
+		modal.open();
+	}
 
-            // Encrypted note: show appropriate buttons based on locked/unlocked state
-            const content = element.textContent ?? "";
-            if (!content.includes(PLACEHOLDER_MARKER)) return; // not a placeholder
+	async promptUnlock(file: TFile): Promise<void> {
+		const entry = await this.store.findByPath(file.path);
+		if (!entry) {
+			new Notice("This note is not encrypted.");
+			return;
+		}
+		if (this.runtime.isUnlocked(file.path)) {
+			new Notice("This note is already unlocked.");
+			return;
+		}
 
-            const state = this.runtime.get(file.path);
-            if (state.locked) {
-                const unlockBtn = document.createElement("button");
-                unlockBtn.textContent = "Unlock";
-                unlockBtn.onclick = () => void this.openUnlock(file);
-                wrap.appendChild(unlockBtn);
-            } else {
-                const lockBtn = document.createElement("button");
-                lockBtn.textContent = "Lock";
-                lockBtn.onclick = () => void this.lockNote(file);
-                wrap.appendChild(lockBtn);
+		const content = await this.app.vault.read(file);
+		if (!isPlaceholder(content)) {
+			this.showCrashRecoveryPasswordDialog(file, entry.id, content);
+			return;
+		}
+		this.showUnlockDialog(file, entry.id);
+	}
 
-                const resetBtn = document.createElement("button");
-                resetBtn.textContent = "Reset Password";
-                resetBtn.onclick = () => void this.resetPassword(file);
-                wrap.appendChild(resetBtn);
-            }
-            element.prepend(wrap);
-        });
-    }
+	async lockNote(file: TFile): Promise<void> {
+		await this.runSerialized(file.path, async () => {
+			await this.lockNoteUnlocked(file);
+		});
+	}
 
-    // ---------- Private methods ----------
-    private async createEncryptedNote(file: TFile, password: string): Promise<void> {
-        const plaintext = await this.app.vault.read(file);
-        const id = crypto.randomUUID();
-        const result = await encryptPayload(id, plaintext, password);
+	async lockAll(): Promise<void> {
+		const unlocked = this.runtime.getAllUnlocked();
+		for (const notePath of unlocked) {
+			const file = this.app.vault.getAbstractFileByPath(notePath);
+			if (file instanceof TFile) {
+				try {
+					await this.lockNote(file);
+				} catch (error) {
+					console.error(`[PerNoteEncrypt] Failed to lock ${notePath}:`, error);
+				}
+			}
+		}
+	}
 
-        await this.store.register(file.path, id);
-        await this.store.savePayload(result.payload);
+	async resetPassword(file: TFile): Promise<void> {
+		const state = this.runtime.getIfExists(file.path);
+		if (!state || state.locked) {
+			new Notice("Unlock the note before resetting its password.");
+			return;
+		}
+		if (this.openDialogs.has(file.path)) {
+			return;
+		}
 
-        // Write placeholder
-        await this.writePlaceholder(file, result.payload.updatedAt);
+		this.openDialogs.add(file.path);
+		const modal = new SetPasswordModal(
+			this.app,
+			"Reset password",
+			"Update password",
+			async (newPassword) => {
+				try {
+					await this.runSerialized(file.path, async () => {
+						const current = this.runtime.getIfExists(file.path);
+						if (!current || current.locked || current.plaintext === undefined) {
+							throw new Error("Note is no longer unlocked.");
+						}
 
-        this.runtime.markLocked(file.path);
-        new Notice("Note encrypted");
-    }
+						const existing = await this.store.loadPayloadWithFallback(current.id);
+						if (!existing) {
+							throw new Error("Encrypted payload is missing.");
+						}
 
-    private async lockNoteInternal(file: TFile): Promise<void> {
-        const state = this.runtime.get(file.path);
-        if (state.locked) return;
+						const result = await reencryptPayload(
+							existing,
+							current.plaintext,
+							newPassword,
+						);
 
-        // Immediately mark as locked to prevent further edits
-        state.locked = true;
+						await this.store.savePayload(current.id, result.payload);
+						this.runtime.updateCryptoKey(file.path, result.cryptoKey);
+						this.runtime.clearDirty(file.path);
+						await this.store.saveDelayedSafeBackup(current.id);
+					});
 
-        try {
-            if (!state.plaintext) return;
+					new Notice("Password updated.");
+					return true;
+				} catch (error) {
+					console.error("[PerNoteEncrypt] Reset password failed:", error);
+					return error instanceof Error ? error.message : "Failed to update password.";
+				}
+			},
+		);
 
-            const payload = await this.store.loadPayload(state.id);
-            if (!payload) throw new Error("Payload missing");
+		const originalClose = modal.onClose.bind(modal);
+		modal.onClose = () => {
+			this.openDialogs.delete(file.path);
+			originalClose();
+		};
+		modal.open();
+	}
 
-            const hash = await sha256Hex(state.plaintext);
-            if (hash !== payload.plaintextHash) {
-                // Content changed – re‑encrypt before locking
-                const updated = await encryptWithExistingKey(
-                    state.plaintext,
-                    state.cryptoKey!,
-                    payload
-                );
-                await this.store.savePayload(updated);
-            }
+	async removeEncryption(file: TFile): Promise<void> {
+		const entry = await this.store.findByPath(file.path);
+		if (!entry) {
+			new Notice("This note is not encrypted.");
+			return;
+		}
 
-            await this.writePlaceholder(file, new Date().toISOString());
-        } finally {
-            this.runtime.markLocked(file.path); // clears plaintext and cryptoKey
-        }
-    }
+		const state = this.runtime.getIfExists(file.path);
+		if (state && !state.locked) {
+			let plaintext = state.plaintext;
+			if (plaintext === undefined) {
+				const disk = await this.app.vault.read(file);
+				if (isPlaceholder(disk)) {
+					new Notice("Unable to recover plaintext from unlocked state.");
+					return;
+				}
+				plaintext = disk;
+			}
+			await this.executePermanentDecrypt(file, entry.id, plaintext);
+			return;
+		}
 
-    private async writePlaceholder(file: TFile, updatedAt: string): Promise<void> {
-        this.internalWrite.add(file.path);
-        try {
-            await this.app.vault.modify(file, buildPlaceholder(updatedAt));
-        } finally {
-            queueMicrotask(() => this.internalWrite.delete(file.path));
-        }
-    }
+		// Locked note: prompt password and decrypt in memory first.
+		if (this.openDialogs.has(file.path)) {
+			return;
+		}
+		this.openDialogs.add(file.path);
 
-    private async unlockNote(file: TFile, id: string, password: string): Promise<boolean> {
-        const payload = await this.store.loadPayload(id);
-        if (!payload) return false;
+		const modal = new PasswordModal(
+			this.app,
+			"Remove encryption",
+			"Decrypt permanently",
+			async (password) => {
+				try {
+					const verified = await this.decryptWithFallback(entry.id, password);
+					await this.executePermanentDecrypt(file, entry.id, verified.plaintext);
+					return true;
+				} catch (error) {
+					console.error("[PerNoteEncrypt] Permanent decrypt failed:", error);
+					return "Invalid password or corrupted payload.";
+				}
+			},
+			{
+				description:
+					"Enter the note password to permanently decrypt this note back to plain text and remove its encrypted backups.",
+			},
+		);
 
-        try {
-            const result = await decryptPayload(payload, password);
+		const originalClose = modal.onClose.bind(modal);
+		modal.onClose = () => {
+			this.openDialogs.delete(file.path);
+			originalClose();
+		};
+		modal.open();
+	}
 
-            this.runtime.markUnlocked(
-                file.path,
-                id,
-                result.plaintext,
-                result.cryptoKey
-            );
+	// ---------- Core serialized state transitions ----------
 
-            // Write plaintext to the note
-            this.internalWrite.add(file.path);
-            try {
-                await this.app.vault.modify(file, result.plaintext);
-            } finally {
-                queueMicrotask(() => this.internalWrite.delete(file.path));
-            }
+	private async createEncryptedNote(file: TFile, password: string): Promise<void> {
+		await this.runSerialized(file.path, async () => {
+			const existingEntry = await this.store.findByPath(file.path);
+			if (existingEntry) {
+				throw new Error("This note is already encrypted.");
+			}
 
-            new Notice("Note unlocked");
-            this.runtime.scheduleAutoLock(file.path, () => {
-                void this.lockNote(file);
-            });
-            return true;
-        } catch (e) {
-            console.error(e);
-            return false;
-        }
-    }
+			const plaintext = await this.app.vault.read(file);
+			if (isPlaceholder(plaintext)) {
+				throw new Error("This note already contains an encryption placeholder.");
+			}
 
-    private async onFileOpen(file: TFile | null): Promise<void> {
-        if (!file) return;
+			const id = uuid();
+			const result = await encryptPayload(id, plaintext, password);
 
-        // Lock previous active file if it was unlocked
-        if (this.activeFile && this.activeFile !== file.path) {
-            const prevFile = this.app.vault.getAbstractFileByPath(this.activeFile);
-            if (prevFile instanceof TFile) {
-                await this.lockNote(prevFile);
-            }
-        }
-        this.activeFile = file.path;
+			// Strict crash-safe order: .enc -> index.json -> placeholder .md (with rollback).
+			await this.store.savePayload(id, result.payload);
 
-        const entry = await this.store.findByPath(file.path);
-        if (!entry) return;
+			try {
+				await this.store.register(file.path, id);
+			} catch (registerError) {
+				await this.store.deletePayloadAndBackups(id);
+				throw registerError;
+			}
 
-        const payload = await this.store.loadPayload(entry.id);
-        if (!payload) return;
+			try {
+				await this.writeFileInternal(file, buildPlaceholder(result.payload.updatedAt));
+			} catch (placeholderError) {
+				await this.store.unregister(file.path);
+				await this.store.deletePayloadAndBackups(id);
+				throw placeholderError;
+			}
 
-        const content = await this.app.vault.cachedRead(file);
-        // If the file no longer contains the placeholder, assume it's already unlocked or corrupted
-        if (!content.includes(PLACEHOLDER_MARKER)) {
-            // Force lock to re-encrypt (will write placeholder)
-            await this.lockNote(file);
-        }
+			this.runtime.markLocked(file.path);
+			this.notifyStateChange();
+			new Notice("Note encrypted.");
 
-        this.showUnlockDialog(file, entry.id);
-    }
+			// Immediately create Tier 2 verified safe backup.
+			void this.store.saveDelayedSafeBackup(id).catch((error) => {
+				console.error("[PerNoteEncrypt] Initial safe backup failed:", error);
+			});
+		});
+	}
 
-    private showUnlockDialog(file: TFile, id: string): void {
-        if (this.openUnlockDialogs.has(file.path)) return;
-        this.openUnlockDialogs.add(file.path);
+	private async unlockNote(
+		file: TFile,
+		id: string,
+		password: string,
+	): Promise<boolean | string> {
+		return this.runSerialized(file.path, async () => {
+			try {
+				const verified = await this.decryptWithFallback(id, password);
 
-        const modal = new PasswordModal(
-            this.app,
-            "Unlock Note",
-            "Unlock",
-            async (password) => {
-                return this.unlockNote(file, id, password);
-            }
-        );
+				if (verified.source !== "primary") {
+					new Notice("Recovered note from encrypted backup.");
+					await this.store.savePayload(id, verified.payload);
+				}
 
-        const originalClose = modal.onClose?.bind(modal);
-        modal.onClose = () => {
-            this.openUnlockDialogs.delete(file.path);
-            if (originalClose) originalClose();
-        };
-        modal.open();
-    }
+				this.runtime.markUnlocked(
+					file.path,
+					id,
+					verified.plaintext,
+					verified.cryptoKey,
+				);
 
-    private async openUnlock(file: TFile): Promise<void> {
-        const entry = await this.store.findByPath(file.path);
-        if (!entry) return;
-        this.showUnlockDialog(file, entry.id);
-    }
+				await this.writeFileInternal(file, verified.plaintext);
+				this.scheduleIdleLock(file);
+				this.notifyStateChange();
+				new Notice("Note unlocked.");
+				return true;
+			} catch (error) {
+				console.error("[PerNoteEncrypt] Unlock failed:", error);
+				return "Invalid password.";
+			}
+		});
+	}
 
-    private async onDelete(file: TFile): Promise<void> {
-        const entry = await this.store.findByPath(file.path);
-        if (!entry) return;
+	private async syncDirtyNote(file: TFile): Promise<void> {
+		await this.runSerialized(file.path, async () => {
+			await this.syncDirtyNoteUnlocked(file);
+		});
+	}
 
-        await this.store.deletePayload(entry.id);
-        await this.store.unregister(file.path);
-        this.runtime.remove(file.path);
-    }
+	private async syncDirtyNoteUnlocked(file: TFile): Promise<boolean> {
+		const state = this.runtime.getIfExists(file.path);
+		if (
+			!state ||
+			state.locked ||
+			!state.dirty ||
+			state.plaintext === undefined ||
+			!state.cryptoKey
+		) {
+			return false;
+		}
 
-    // For internal use – force lock without checking (used by file-open)
-    async forceLock(file: TFile): Promise<void> {
-        if (!this.runtime.isUnlocked(file.path)) return;
-        await this.lockNote(file);
-    }
+		const snapshotPlaintext = state.plaintext;
+		const existing = await this.store.loadPayloadWithFallback(state.id);
+		if (!existing) {
+			throw new Error("Encrypted payload is missing.");
+		}
+
+		const updated = await encryptWithExistingKey(
+			snapshotPlaintext,
+			state.cryptoKey,
+			existing,
+		);
+		await this.store.savePayload(state.id, updated);
+
+		if (state.plaintext === snapshotPlaintext) {
+			this.runtime.clearDirty(file.path);
+		}
+		return true;
+	}
+
+	private async runSafeBackup(file: TFile): Promise<void> {
+		await this.runSerialized(file.path, async () => {
+			const state = this.runtime.getIfExists(file.path);
+			if (!state || state.locked) {
+				return;
+			}
+
+			if (state.dirty) {
+				await this.syncDirtyNoteUnlocked(file);
+			}
+			await this.store.saveDelayedSafeBackup(state.id);
+		});
+	}
+
+	private async lockNoteUnlocked(file: TFile): Promise<void> {
+		const state = this.runtime.getIfExists(file.path);
+		if (!state || state.locked) {
+			return;
+		}
+
+		this.runtime.clearAllTimers(file.path);
+		const noteId = state.id;
+
+		try {
+			if (state.plaintext !== undefined && state.cryptoKey) {
+				const existing = await this.store.loadPayloadWithFallback(noteId);
+				if (!existing) {
+					throw new Error("Encrypted payload is missing.");
+				}
+				if (state.dirty) {
+					const updated = await encryptWithExistingKey(
+						state.plaintext,
+						state.cryptoKey,
+						existing,
+					);
+					await this.store.savePayload(noteId, updated);
+				}
+				await this.store.saveDelayedSafeBackup(noteId);
+			}
+
+			await this.writeFileInternal(file, buildPlaceholder(new Date().toISOString()));
+			this.runtime.markLocked(file.path);
+			this.notifyStateChange();
+			new Notice("Note locked.");
+		} catch (error) {
+			console.error(`[PerNoteEncrypt] Failed to lock ${file.path}:`, error);
+			new Notice("Failed to lock note. Plain text was preserved on disk.");
+			throw error;
+		}
+	}
+
+	private async executePermanentDecrypt(
+		file: TFile,
+		id: string,
+		plaintext: string,
+	): Promise<void> {
+		await this.runSerialized(file.path, async () => {
+			// 1. Cancel all per-note timers first.
+			this.runtime.clearAllTimers(file.path);
+
+			// 2. Write verified plaintext to the note file on disk.
+			await this.writeFileInternal(file, plaintext);
+
+			// 3. Atomically unregister note path from index.json.
+			await this.store.unregister(file.path);
+
+			// 4. Clear RuntimeStore for this note path.
+			this.runtime.remove(file.path);
+
+			// 5. Delete primary .enc and all .safe.enc / .bak* backups ONLY after steps 2–3 succeed.
+			await this.store.deletePayloadAndBackups(id);
+
+			// 6. Notify UI and user.
+			this.notifyStateChange();
+			new Notice("Encryption removed; note restored to plain text.");
+		});
+	}
+
+	private async handleCrashRecovery(
+		file: TFile,
+		id: string,
+		diskContent: string,
+		verified: VerifiedDecryption,
+	): Promise<void> {
+		await this.runSerialized(file.path, async () => {
+			const latestDisk = await this.app.vault.read(file);
+			const effectiveDisk = isPlaceholder(latestDisk) ? diskContent : latestDisk;
+
+			if (effectiveDisk === verified.plaintext) {
+				this.runtime.markUnlocked(
+					file.path,
+					id,
+					effectiveDisk,
+					verified.cryptoKey,
+				);
+				this.scheduleIdleLock(file);
+				this.notifyStateChange();
+				new Notice("Recovered unlocked note session.");
+				return;
+			}
+
+			const choice = await promptCrashRecovery(this.app, file.basename);
+			if (choice === "keep-disk") {
+				const updated = await encryptWithExistingKey(
+					effectiveDisk,
+					verified.cryptoKey,
+					verified.payload,
+				);
+				await this.store.savePayload(id, updated);
+				await this.store.saveDelayedSafeBackup(id);
+
+				this.runtime.markUnlocked(
+					file.path,
+					id,
+					effectiveDisk,
+					verified.cryptoKey,
+				);
+				this.scheduleIdleLock(file);
+				this.notifyStateChange();
+				new Notice("Kept disk text and updated encrypted backup.");
+				return;
+			}
+
+			if (choice === "restore-backup") {
+				await this.writeFileInternal(file, verified.plaintext);
+				if (verified.source !== "primary") {
+					await this.store.savePayload(id, verified.payload);
+				}
+				this.runtime.markUnlocked(
+					file.path,
+					id,
+					verified.plaintext,
+					verified.cryptoKey,
+				);
+				this.scheduleIdleLock(file);
+				this.notifyStateChange();
+				new Notice("Restored last encrypted backup.");
+			}
+		});
+	}
+
+	// ---------- Event handlers ----------
+
+	private onEditorChange(editor: Editor, info: MarkdownView | MarkdownFileInfo): void {
+		const file = info.file;
+		if (!file) {
+			return;
+		}
+		if (this.internalWrite.has(file.path)) {
+			return;
+		}
+		if (!this.runtime.isUnlocked(file.path)) {
+			return;
+		}
+
+		const updated = this.runtime.updateContent(file.path, editor.getValue());
+		if (!updated) {
+			return;
+		}
+
+		// Reset idle auto-lock timer on user activity.
+		this.scheduleIdleLock(file);
+
+		// Tier 1: debounced fast sync to primary .enc.
+		this.runtime.scheduleFastSync(file.path, this.getFastSyncMs(), () => {
+			void this.syncDirtyNote(file).catch((error) => {
+				console.error(`[PerNoteEncrypt] Fast sync failed for ${file.path}:`, error);
+			});
+		});
+
+		// Tier 2: periodic delayed safe backup (not reset while already pending).
+		this.runtime.scheduleSafeBackup(file.path, this.getSafeBackupMs(), () => {
+			void this.runSafeBackup(file).catch((error) => {
+				console.error(`[PerNoteEncrypt] Safe backup failed for ${file.path}:`, error);
+			});
+		});
+	}
+
+	private async onFileOpen(file: TFile | null): Promise<void> {
+		const token = ++this.openToken;
+		if (!file) {
+			return;
+		}
+
+		if (
+			this.getSettings().lockOnTabSwitch &&
+			this.activeFile &&
+			this.activeFile !== file.path &&
+			this.runtime.isUnlocked(this.activeFile)
+		) {
+			const prevFile = this.app.vault.getAbstractFileByPath(this.activeFile);
+			if (prevFile instanceof TFile) {
+				await this.lockNote(prevFile);
+			}
+		}
+
+		this.activeFile = file.path;
+
+		if (token !== this.openToken) {
+			return;
+		}
+
+		// Already unlocked in memory: do nothing.
+		if (this.runtime.isUnlocked(file.path)) {
+			return;
+		}
+
+		const entry = await this.store.findByPath(file.path);
+		if (!entry || token !== this.openToken) {
+			return;
+		}
+
+		const diskContent = await this.app.vault.read(file);
+		if (token !== this.openToken) {
+			return;
+		}
+
+		if (isPlaceholder(diskContent)) {
+			this.showUnlockDialog(file, entry.id);
+			return;
+		}
+
+		// Unclean crash while unlocked: never overwrite disk content!
+		this.showCrashRecoveryPasswordDialog(file, entry.id, diskContent);
+	}
+
+	private async onRename(file: TFile, oldPath: string): Promise<void> {
+		await this.runSerialized(oldPath, async () => {
+			const entry = await this.store.findByPath(oldPath);
+			if (!entry) {
+				return;
+			}
+			await this.store.updatePath(oldPath, file.path);
+			this.runtime.rename(oldPath, file.path);
+			if (this.activeFile === oldPath) {
+				this.activeFile = file.path;
+			}
+			this.notifyStateChange();
+		});
+	}
+
+	private async onDelete(file: TFile): Promise<void> {
+		await this.runSerialized(file.path, async () => {
+			const entry = await this.store.findByPath(file.path);
+			if (!entry) {
+				return;
+			}
+			this.runtime.remove(file.path);
+			await this.store.unregister(file.path);
+			await this.store.deletePayloadAndBackups(entry.id);
+			if (this.activeFile === file.path) {
+				this.activeFile = null;
+			}
+			this.notifyStateChange();
+		});
+	}
+
+	// ---------- Dialog & crypto helpers ----------
+
+	private showUnlockDialog(file: TFile, id: string): void {
+		if (this.openDialogs.has(file.path)) {
+			return;
+		}
+		this.openDialogs.add(file.path);
+
+		const modal = new PasswordModal(
+			this.app,
+			"Unlock note",
+			"Unlock",
+			async (password) => this.unlockNote(file, id, password),
+		);
+
+		const originalClose = modal.onClose.bind(modal);
+		modal.onClose = () => {
+			this.openDialogs.delete(file.path);
+			originalClose();
+		};
+		modal.open();
+	}
+
+	private showCrashRecoveryPasswordDialog(
+		file: TFile,
+		id: string,
+		diskContent: string,
+	): void {
+		if (this.openDialogs.has(file.path)) {
+			return;
+		}
+		this.openDialogs.add(file.path);
+
+		const modal = new PasswordModal(
+			this.app,
+			"Recover encrypted note",
+			"Verify password",
+			async (password) => {
+				try {
+					const verified = await this.decryptWithFallback(id, password);
+					void this.handleCrashRecovery(file, id, diskContent, verified);
+					return true;
+				} catch {
+					return "Invalid password.";
+				}
+			},
+			{
+				description:
+					"Unencrypted text was found on disk for this encrypted note. Enter your password to compare it against the encrypted backup.",
+			},
+		);
+
+		const originalClose = modal.onClose.bind(modal);
+		modal.onClose = () => {
+			this.openDialogs.delete(file.path);
+			originalClose();
+		};
+		modal.open();
+	}
+
+	private async decryptWithFallback(
+		id: string,
+		password: string,
+	): Promise<VerifiedDecryption> {
+		const candidates = await this.store.loadBackupCandidates(id);
+		if (candidates.length === 0) {
+			throw new Error("Encrypted payload and backups are missing.");
+		}
+
+		let lastError: unknown;
+		for (const candidate of candidates) {
+			try {
+				const result = await decryptPayload(candidate.payload, password);
+				return {
+					plaintext: result.plaintext,
+					cryptoKey: result.cryptoKey,
+					payload: candidate.payload,
+					source: candidate.source,
+				};
+			} catch (error) {
+				lastError = error;
+			}
+		}
+
+		throw lastError instanceof Error ? lastError : new Error("Invalid password");
+	}
+
+	private scheduleIdleLock(file: TFile): void {
+		this.runtime.scheduleIdleLock(file.path, this.getAutoLockMs(), () => {
+			void this.lockNote(file).catch((error) => {
+				console.error(`[PerNoteEncrypt] Auto-lock failed for ${file.path}:`, error);
+			});
+		});
+	}
+
+	private async writeFileInternal(file: TFile, content: string): Promise<void> {
+		this.internalWrite.add(file.path);
+		try {
+			await this.app.vault.modify(file, content);
+		} finally {
+			window.setTimeout(() => {
+				this.internalWrite.delete(file.path);
+			}, 0);
+		}
+	}
 }

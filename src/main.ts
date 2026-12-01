@@ -7,7 +7,7 @@ import { TemplateCommandSuggest } from "./modules/templateCommand/templateComman
 import { MagicWikilinkModule } from "./modules/magicWikilink/magicWikilink";
 import { CodeExecutorModule } from "./modules/codeExecutor/codeExecutor";
 import { FileTreeColoringModule } from "./modules/fileTreeColoring/fileTreeColoring";
-//import { PerNoteEncryptModule } from "./modules/perNoteEncrypt/perNoteEncrypt";
+import { PerNoteEncryptModule } from "./modules/perNoteEncrypt/perNoteEncrypt";
 import { AutoNoteFolderNRenameModule } from "./modules/autoNoteFolderNRename/autoNoteFolderNRename";
 import { AssistantDotModule } from "./modules/assistantDot/assistantDot";
 import { InstaNoteModule } from "./modules/instaNote/instaNote";
@@ -23,6 +23,7 @@ export default class MyPlugin extends Plugin {
 	instaNote!: InstaNoteModule;
 	transcribe!: TranscribeModule;
 	homepage!: HomepageModule;
+	encryptModule!: PerNoteEncryptModule;
 	private saveQueue: Promise<void> = Promise.resolve();
 	private unloaded = false;
 
@@ -55,6 +56,11 @@ export default class MyPlugin extends Plugin {
 
 		this.homepage = new HomepageModule(this);
 		this.homepage.register();
+
+		this.encryptModule = PerNoteEncryptModule.getInstance(this);
+		void this.encryptModule.register().catch((err) => {
+			console.error("[WOP] Failed to register perNoteEncrypt module:", err);
+		});
 
 		// Add plugin settings UI for triggers and command lists.
 		this.addSettingTab(new WopSettingTab(this.app, this));
@@ -92,7 +98,11 @@ export default class MyPlugin extends Plugin {
 		} catch (err) {
 			console.error("[WOP] Failed to destroy autoFolderRename module:", err);
 		}
-		// this.encryptModule?.destroy();
+		try {
+			this.encryptModule?.destroy();
+		} catch (err) {
+			console.error("[WOP] Failed to destroy perNoteEncrypt module:", err);
+		}
 	}
 
 	async loadSettings() {

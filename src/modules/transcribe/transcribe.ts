@@ -1,3 +1,4 @@
+import * as fs from "fs/promises";
 import {
     App,
     MarkdownView,
@@ -10,13 +11,20 @@ import {
 import { AssistantDotModule } from "../assistantDot/assistantDot";
 import { safeNoteTitle } from "../../utils/vaultPaths";
 import type { DotActivityState, DotQueueItem } from "../assistantDot/types";
-import { isPipelineCancelledError, TranscribePipelineRunner } from "./pipeline";
+import {
+    CapturedFrameResult,
+    formatTimestamp,
+    isPipelineCancelledError,
+    TranscribePipelineRunner,
+} from "./pipeline";
 import { TranscriptReviewView } from "./reviewView";
 import { detachNonMainReviewLeaves, findMainNoteLeaf, openReviewInMainWindow } from "./mainWindowReview";
 import type { TranscribeSettings } from "./settings";
 import {
     CachedTranscriptPayload,
     TranscribeJob,
+    TranscriptFrame,
+    TranscriptSegment,
     VIEW_TYPE_TRANSCRIPT_REVIEW,
 } from "./types";
 
@@ -549,23 +557,95 @@ export class TranscribeModule {
         }
     }
 
+    private async persistFramesAndAttach(
+        jobId: string,
+        segments: TranscriptSegment[],
+        frames: CapturedFrameResult[],
+    ): Promise<void> {
+        if (frames.length === 0 || segments.length === 0 || this.isDestroyed) {
+            return;
+        }
+
+        const adapter = this.plugin.app.vault.adapter;
+        if (!(await adapter.exists(CACHE_FOLDER))) {
+            await adapter.mkdir(CACHE_FOLDER);
+        }
+
+        const framesFolder = normalizePath(`${CACHE_FOLDER}/${jobId}-frames`);
+        if (!(await adapter.exists(framesFolder))) {
+            await adapter.mkdir(framesFolder);
+        }
+
+        for (let idx = 0; idx < frames.length; idx++) {
+            if (this.isDestroyed) {
+                return;
+            }
+            const frame = frames[idx];
+            if (!frame) {
+                continue;
+            }
+
+            try {
+                const fileBuf = await fs.readFile(frame.tempFilePath);
+                const arrayBuf = Uint8Array.from(fileBuf).buffer;
+                const framePath = normalizePath(`${framesFolder}/frame-${idx + 1}.jpg`);
+                await adapter.writeBinary(framePath, arrayBuf);
+
+                const transcriptFrame: TranscriptFrame = {
+                    id: `frame-${idx + 1}`,
+                    path: framePath,
+                    timestampSec: frame.timestampSec,
+                    timestamp: formatTimestamp(frame.timestampSec),
+                    kind: frame.kind,
+                    caption: frame.caption,
+                };
+
+                // Attach frame to the nearest segment by |seg.startSec - frame.timestampSec|.
+                let bestSeg = segments[0];
+                let bestDist = bestSeg ? Math.abs(bestSeg.startSec - frame.timestampSec) : Number.POSITIVE_INFINITY;
+                for (const seg of segments) {
+                    const dist = Math.abs(seg.startSec - frame.timestampSec);
+                    if (dist < bestDist) {
+                        bestDist = dist;
+                        bestSeg = seg;
+                    }
+                }
+                if (bestSeg) {
+                    if (!bestSeg.images) {
+                        bestSeg.images = [];
+                    }
+                    bestSeg.images.push(transcriptFrame);
+                }
+            } catch {
+                // Skip unreadable temp frame without failing transcript persistence.
+            }
+        }
+    }
+
     private async executeJob(job: TranscribeJob): Promise<void> {
         const cfg = this.plugin.settings.transcribe;
         let stageLabel = "Starting";
 
         try {
-            const result = await this.runner.runJob(job.url, cfg, (evt) => {
-                if (this.isDestroyed) {
-                    return;
-                }
-                job.status = evt.status;
-                job.progress = evt.progress;
-                stageLabel = evt.stageLabel;
-                if (evt.title) {
-                    job.title = evt.title;
-                }
-                this.syncDotActivity(stageLabel);
-            });
+            const result = await this.runner.runJob(
+                job.url,
+                cfg,
+                (evt) => {
+                    if (this.isDestroyed) {
+                        return;
+                    }
+                    job.status = evt.status;
+                    job.progress = evt.progress;
+                    stageLabel = evt.stageLabel;
+                    if (evt.title) {
+                        job.title = evt.title;
+                    }
+                    this.syncDotActivity(stageLabel);
+                },
+                async (pendingResult) => {
+                    await this.persistFramesAndAttach(job.id, pendingResult.segments, pendingResult.frames);
+                },
+            );
 
             if (this.isDestroyed) {
                 return;
@@ -576,8 +656,8 @@ export class TranscribeModule {
                 url: job.url,
                 title: result.title,
                 createdAt: Date.now(),
-                sttEngine: cfg.sttEngine,
-                llmEngine: cfg.llmMode,
+                sttEngine: cfg.sttServerKind,
+                llmEngine: "llama-server",
                 notePath: job.notePath,
                 segments: result.segments,
             };
@@ -787,8 +867,8 @@ export class TranscribeModule {
             fm.source = job.url;
             fm.created = moment().format("YYYY-MM-DD HH:mm");
             fm.type = "video-distillation";
-            fm.stt_engine = cfg.sttEngine;
-            fm.llm_engine = cfg.llmMode;
+            fm.stt_engine = cfg.sttServerKind;
+            fm.llm_engine = "llama-server";
             fm.transcript_cache = job.cachePath;
             fm.transcript_job_id = job.id;
         });
@@ -802,11 +882,33 @@ export class TranscribeModule {
         return findMainNoteLeaf(this.plugin.app.workspace, notePath);
     }
 
+    private async removeFolderRecursive(folderPath: string): Promise<void> {
+        const adapter = this.plugin.app.vault.adapter;
+        if (!(await adapter.exists(folderPath))) {
+            return;
+        }
+        try {
+            const listing = await adapter.list(folderPath);
+            for (const filePath of listing.files) {
+                await adapter.remove(filePath).catch(() => undefined);
+            }
+            for (const subFolder of listing.folders) {
+                await this.removeFolderRecursive(subFolder);
+            }
+            await adapter.rmdir(folderPath, true).catch(() => undefined);
+        } catch {
+            // Ignore cleanup errors on already-removed folders.
+        }
+    }
+
     private async purgeJobCache(jobId: string, cachePath: string, notePath?: string): Promise<void> {
         const adapter = this.plugin.app.vault.adapter;
         if (await adapter.exists(cachePath)) {
             await adapter.remove(cachePath);
         }
+
+        const framesFolder = normalizePath(`${CACHE_FOLDER}/${jobId}-frames`);
+        await this.removeFolderRecursive(framesFolder);
 
         let purgedNotePath = notePath;
         const idx = this.jobs.findIndex((j) => j.id === jobId);

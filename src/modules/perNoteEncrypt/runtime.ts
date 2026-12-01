@@ -1,101 +1,211 @@
-import { AUTO_LOCK_MS, PLACEHOLDER_MARKER, RuntimeNoteState } from "./types";
+import type { CryptoKey } from "./polyfill";
+import { isPlaceholder } from "./placeholder";
+import type { RuntimeNoteState } from "./types";
 
 export class RuntimeStore {
-    private states = new Map<string, RuntimeNoteState>();
+	private states = new Map<string, RuntimeNoteState>();
 
-    get(path: string): RuntimeNoteState {
-        let state = this.states.get(path);
-        if (!state) {
-            state = {
-                id: "",
-                locked: true,
-                dirty: false,
-            };
-            this.states.set(path, state);
-        }
-        return state;
-    }
+	getIfExists(path: string): RuntimeNoteState | undefined {
+		return this.states.get(path);
+	}
 
-    remove(path: string): void {
-        const state = this.states.get(path);
-        if (state?.pendingTimer) {
-            window.clearTimeout(state.pendingTimer);
-        }
-        this.states.delete(path);
-    }
+	isUnlocked(path: string): boolean {
+		const state = this.states.get(path);
+		return state !== undefined && !state.locked;
+	}
 
-    clearAll(): void {
-        for (const state of this.states.values()) {
-            if (state.pendingTimer) {
-                window.clearTimeout(state.pendingTimer);
-            }
-        }
-        this.states.clear();
-    }
+	isDirty(path: string): boolean {
+		return this.states.get(path)?.dirty === true;
+	}
 
-    markUnlocked(path: string, id: string, plaintext: string, cryptoKey: CryptoKey): void {
-        const state = this.get(path);
-        state.id = id;
-        state.locked = false;
-        state.dirty = false;
-        state.plaintext = plaintext;
-        state.lastKnownGoodPlaintext = plaintext;   // FIX
-        state.cryptoKey = cryptoKey;
-        state.lastActivity = Date.now();
-    }
+	markUnlocked(path: string, id: string, plaintext: string, cryptoKey: CryptoKey): void {
+		const existing = this.states.get(path);
+		if (existing) {
+			this.clearTimersOnState(existing);
+		}
+		this.states.set(path, {
+			id,
+			locked: false,
+			dirty: false,
+			plaintext,
+			cryptoKey,
+			lastActivity: Date.now(),
+		});
+	}
 
-    markLocked(path: string): void {
-        const state = this.get(path);
-        state.locked = true;
-        state.dirty = false;
-        delete state.plaintext;
-        delete state.cryptoKey;
-        delete state.lastActivity;
-        if (state.pendingTimer) {
-            window.clearTimeout(state.pendingTimer);
-            delete state.pendingTimer;
-        }
-    }
+	markLocked(path: string): void {
+		const state = this.states.get(path);
+		if (!state) {
+			return;
+		}
+		this.clearTimersOnState(state);
+		delete state.plaintext;
+		delete state.cryptoKey;
+		delete state.lastActivity;
+		state.locked = true;
+		state.dirty = false;
+		this.states.delete(path);
+	}
 
-    updateContent(path: string, content: string): void {
-        const state = this.get(path);
-        // Ignore updates that contain the placeholder marker (e.g., after lock)
-        if (content.includes(PLACEHOLDER_MARKER)) {
-            return;
-        }
-        state.plaintext = content;
-        state.lastKnownGoodPlaintext = content;
-        state.dirty = true;
-        state.lastActivity = Date.now();
-    }
+	remove(path: string): void {
+		this.markLocked(path);
+	}
 
-    isUnlocked(path: string): boolean {
-        return !this.get(path).locked;
-    }
+	clearAll(): void {
+		for (const state of this.states.values()) {
+			this.clearTimersOnState(state);
+			delete state.plaintext;
+			delete state.cryptoKey;
+			delete state.lastActivity;
+		}
+		this.states.clear();
+	}
 
-    isDirty(path: string): boolean {
-        return this.get(path).dirty;
-    }
+	rename(oldPath: string, newPath: string): void {
+		if (oldPath === newPath) {
+			return;
+		}
+		const state = this.states.get(oldPath);
+		if (!state) {
+			return;
+		}
+		const existingTarget = this.states.get(newPath);
+		if (existingTarget) {
+			this.clearTimersOnState(existingTarget);
+		}
+		this.states.delete(oldPath);
+		this.states.set(newPath, state);
+	}
 
-    clearDirty(path: string): void {
-        this.get(path).dirty = false;
-    }
+	updateContent(path: string, content: string): boolean {
+		const state = this.states.get(path);
+		if (!state || state.locked) {
+			return false;
+		}
+		if (isPlaceholder(content)) {
+			return false;
+		}
+		state.plaintext = content;
+		state.dirty = true;
+		state.lastActivity = Date.now();
+		return true;
+	}
 
-    scheduleAutoLock(path: string, callback: () => void): void {
-        const state = this.get(path);
-        if (state.pendingTimer) {
-            window.clearTimeout(state.pendingTimer);
-        }
-        state.pendingTimer = window.setTimeout(callback, AUTO_LOCK_MS);
-    }
+	clearDirty(path: string): void {
+		const state = this.states.get(path);
+		if (state) {
+			state.dirty = false;
+		}
+	}
 
-    getAllUnlocked(): string[] {
-        const result: string[] = [];
-        for (const [path, state] of this.states) {
-            if (!state.locked) {
-                result.push(path);
-            }
-        }
-        return result;
-    }
+	updateCryptoKey(path: string, cryptoKey: CryptoKey): void {
+		const state = this.states.get(path);
+		if (state && !state.locked) {
+			state.cryptoKey = cryptoKey;
+		}
+	}
+
+	// ---------- Three-timer management ----------
+
+	clearIdleLockTimer(path: string): void {
+		const state = this.states.get(path);
+		if (state?.idleLockTimer !== undefined) {
+			window.clearTimeout(state.idleLockTimer);
+			delete state.idleLockTimer;
+		}
+	}
+
+	clearFastSyncTimer(path: string): void {
+		const state = this.states.get(path);
+		if (state?.fastSyncTimer !== undefined) {
+			window.clearTimeout(state.fastSyncTimer);
+			delete state.fastSyncTimer;
+		}
+	}
+
+	clearSafeBackupTimer(path: string): void {
+		const state = this.states.get(path);
+		if (state?.safeBackupTimer !== undefined) {
+			window.clearTimeout(state.safeBackupTimer);
+			delete state.safeBackupTimer;
+		}
+	}
+
+	clearAllTimers(path: string): void {
+		const state = this.states.get(path);
+		if (state) {
+			this.clearTimersOnState(state);
+		}
+	}
+
+	scheduleIdleLock(path: string, delayMs: number, callback: () => void): void {
+		const state = this.states.get(path);
+		if (!state || state.locked) {
+			return;
+		}
+		if (state.idleLockTimer !== undefined) {
+			window.clearTimeout(state.idleLockTimer);
+		}
+		state.idleLockTimer = window.setTimeout(() => {
+			delete state.idleLockTimer;
+			callback();
+		}, delayMs);
+	}
+
+	scheduleFastSync(path: string, delayMs: number, callback: () => void): void {
+		const state = this.states.get(path);
+		if (!state || state.locked) {
+			return;
+		}
+		if (state.fastSyncTimer !== undefined) {
+			window.clearTimeout(state.fastSyncTimer);
+		}
+		state.fastSyncTimer = window.setTimeout(() => {
+			delete state.fastSyncTimer;
+			callback();
+		}, delayMs);
+	}
+
+	/**
+	 * Schedules Tier 2 delayed safe backup without resetting an already-pending timer,
+	 * so long continuous editing sessions still receive periodic safe backups.
+	 */
+	scheduleSafeBackup(path: string, delayMs: number, callback: () => void): void {
+		const state = this.states.get(path);
+		if (!state || state.locked) {
+			return;
+		}
+		if (state.safeBackupTimer !== undefined) {
+			return;
+		}
+		state.safeBackupTimer = window.setTimeout(() => {
+			delete state.safeBackupTimer;
+			callback();
+		}, delayMs);
+	}
+
+	getAllUnlocked(): string[] {
+		const result: string[] = [];
+		for (const [path, state] of this.states) {
+			if (!state.locked) {
+				result.push(path);
+			}
+		}
+		return result;
+	}
+
+	private clearTimersOnState(state: RuntimeNoteState): void {
+		if (state.idleLockTimer !== undefined) {
+			window.clearTimeout(state.idleLockTimer);
+			delete state.idleLockTimer;
+		}
+		if (state.fastSyncTimer !== undefined) {
+			window.clearTimeout(state.fastSyncTimer);
+			delete state.fastSyncTimer;
+		}
+		if (state.safeBackupTimer !== undefined) {
+			window.clearTimeout(state.safeBackupTimer);
+			delete state.safeBackupTimer;
+		}
+	}
 }

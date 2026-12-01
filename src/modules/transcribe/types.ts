@@ -6,6 +6,15 @@ export type TranscribeJobStatus =
     | "ready"
     | "error";
 
+export interface TranscriptFrame {
+    id: string;
+    path: string; // Vault-relative path in .obsidian/transcripts-cache/<jobId>-frames/<file>.jpg
+    timestampSec: number;
+    timestamp: string;
+    kind: string; // plot | diagram | equation | code | slide | concept
+    caption: string;
+}
+
 export interface TranscriptSegment {
     id: number;
     startSec: number;
@@ -13,6 +22,7 @@ export interface TranscriptSegment {
     timestamp: string;
     text: string;
     highlight: boolean;
+    images?: TranscriptFrame[];
 }
 
 export interface CachedTranscriptPayload {

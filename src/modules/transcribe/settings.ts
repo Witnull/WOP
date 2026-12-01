@@ -1,19 +1,14 @@
 import { App, Notice, Setting } from "obsidian";
 import { addVaultFolderPickerSetting, browseLocalFile } from "../../utils/vaultPickers";
 import {
-    testFasterWhisper,
     testFfmpeg,
-    testLlamaCli,
     testLlamaServer,
-    testWhisperCli,
-    testWhisperServer,
+    testSttServer,
     testYtDlp,
 } from "./pipeline";
 
-export type SttEngineType = "whisper-cli" | "whisper-server" | "faster-whisper";
-export type LlmEngineMode = "llama-server" | "llama-cli";
+export type SttServerKind = "whisper-server" | "openai-compatible";
 export type LlamaMtpMode = "builtin" | "separate" | "off";
-export type WhisperParallelMode = "auto" | "1" | "2" | "3" | "4";
 
 export interface TranscribeSettings {
     enabled: boolean;
@@ -21,19 +16,19 @@ export interface TranscribeSettings {
     targetFolder: string;
     ytDlpPath: string;
     ffmpegPath: string;
-    sttEngine: SttEngineType;
-    whisperCliPath: string;
-    whisperModelPath: string;
-    whisperServerUrl: string;
-    whisperLanguage: string;
-    whisperParallelMode: WhisperParallelMode;
-    fasterWhisperPythonPath: string;
-    fasterWhisperModel: string;
-    fasterWhisperComputeType: "float16" | "int8" | "int8_float16";
-    llmMode: LlmEngineMode;
+    sttServerKind: SttServerKind;
+    sttServerAutoManage: boolean;
+    sttServerPath: string;
+    sttModelPath: string;
+    sttVadModelPath: string;
+    sttServerUrl: string;
+    sttLanguage: string;
+    sttParallelRequests: number;
+    sttUseMetadataPrompt: boolean;
+    sttAudioNormalize: boolean;
+    sttCustomGlossary: string;
     llamaServerPath: string;
     llamaServerAutoManage: boolean;
-    llamaCliPath: string;
     llamaModelPath: string;
     llamaMtpMode: LlamaMtpMode;
     llamaMtpModelPath: string;
@@ -41,10 +36,14 @@ export interface TranscribeSettings {
     llamaServerUrl: string;
     llamaNgl: number;
     llamaFlashAttn: boolean;
+    llamaKvCacheQuant: boolean;
     llamaContextSize: number;
     llamaThreads: number;
     highlightBatchSize: number;
     highlightPrompt: string;
+    captureInterestingImages: boolean;
+    llamaMmprojPath: string;
+    maxInterestingImages: number;
 }
 
 export const DEFAULT_HIGHLIGHT_PROMPT =
@@ -56,19 +55,19 @@ export const DEFAULT_TRANSCRIBE_SETTINGS: TranscribeSettings = {
     targetFolder: "",
     ytDlpPath: "yt-dlp",
     ffmpegPath: "ffmpeg",
-    sttEngine: "whisper-cli",
-    whisperCliPath: "whisper-cli.exe",
-    whisperModelPath: "",
-    whisperServerUrl: "http://127.0.0.1:8081/inference",
-    whisperLanguage: "auto",
-    whisperParallelMode: "auto",
-    fasterWhisperPythonPath: "python",
-    fasterWhisperModel: "large-v3-turbo",
-    fasterWhisperComputeType: "float16",
-    llmMode: "llama-server",
+    sttServerKind: "whisper-server",
+    sttServerAutoManage: true,
+    sttServerPath: "whisper-server",
+    sttModelPath: "",
+    sttVadModelPath: "",
+    sttServerUrl: "http://127.0.0.1:8178/inference",
+    sttLanguage: "auto",
+    sttParallelRequests: 0,
+    sttUseMetadataPrompt: true,
+    sttAudioNormalize: true,
+    sttCustomGlossary: "",
     llamaServerPath: "llama-server.exe",
     llamaServerAutoManage: true,
-    llamaCliPath: "llama-cli.exe",
     llamaModelPath: "",
     llamaMtpMode: "builtin",
     llamaMtpModelPath: "",
@@ -76,10 +75,14 @@ export const DEFAULT_TRANSCRIBE_SETTINGS: TranscribeSettings = {
     llamaServerUrl: "http://127.0.0.1:8080",
     llamaNgl: 999,
     llamaFlashAttn: true,
+    llamaKvCacheQuant: true,
     llamaContextSize: 16384,
     llamaThreads: 8,
     highlightBatchSize: 80,
     highlightPrompt: DEFAULT_HIGHLIGHT_PROMPT,
+    captureInterestingImages: false,
+    llamaMmprojPath: "",
+    maxInterestingImages: 8,
 };
 
 interface TranscribeSettingsPluginApi {
@@ -100,6 +103,11 @@ const MODEL_FILTERS = [
     { name: "All files", extensions: ["*"] },
 ];
 
+const GGUF_FILTERS = [
+    { name: "GGUF models", extensions: ["gguf"] },
+    { name: "All files", extensions: ["*"] },
+];
+
 function toInt(value: unknown, fallback: number, min: number, max: number): number {
     const parsed = Number(value);
     if (!Number.isFinite(parsed)) {
@@ -108,70 +116,84 @@ function toInt(value: unknown, fallback: number, min: number, max: number): numb
     return Math.max(min, Math.min(max, Math.floor(parsed)));
 }
 
+function readLegacyString(raw: Record<string, unknown>, key: string): string | undefined {
+    const val = raw[key];
+    return typeof val === "string" && val.trim() ? val.trim() : undefined;
+}
+
 export function normalizeTranscribeSettings(
     data: Partial<TranscribeSettings> | null | undefined,
 ): TranscribeSettings {
-    const sttEngine: SttEngineType =
-        data?.sttEngine === "whisper-server" || data?.sttEngine === "faster-whisper"
-            ? data.sttEngine
-            : "whisper-cli";
+    const raw = (data ?? {}) as Record<string, unknown>;
 
-    const llmMode: LlmEngineMode = data?.llmMode === "llama-cli" ? "llama-cli" : "llama-server";
+    const sttServerKind: SttServerKind =
+        data?.sttServerKind === "openai-compatible" ? "openai-compatible" : "whisper-server";
 
     const llamaMtpMode: LlamaMtpMode =
         data?.llamaMtpMode === "separate" || data?.llamaMtpMode === "off"
             ? data.llamaMtpMode
             : "builtin";
 
-    const whisperParallelMode: WhisperParallelMode =
-        data?.whisperParallelMode === "1" ||
-        data?.whisperParallelMode === "2" ||
-        data?.whisperParallelMode === "3" ||
-        data?.whisperParallelMode === "4"
-            ? data.whisperParallelMode
-            : "auto";
-
-    const computeType: "float16" | "int8" | "int8_float16" =
-        data?.fasterWhisperComputeType === "int8" || data?.fasterWhisperComputeType === "int8_float16"
-            ? data.fasterWhisperComputeType
-            : "float16";
-
     const folder = String(data?.targetFolder ?? DEFAULT_TRANSCRIBE_SETTINGS.targetFolder)
         .trim()
         .replace(/\\/g, "/")
         .replace(/^\/+|\/+$/g, "");
 
+    // Backward-compatible migration from legacy whisperModelPath / whisperServerUrl / whisperLanguage / whisperParallelMode.
+    const migratedModelPath =
+        (typeof data?.sttModelPath === "string" ? data.sttModelPath.trim() : undefined) ??
+        readLegacyString(raw, "whisperModelPath") ??
+        "";
+
+    const migratedServerUrl =
+        (typeof data?.sttServerUrl === "string" && data.sttServerUrl.trim() ? data.sttServerUrl.trim() : undefined) ??
+        readLegacyString(raw, "whisperServerUrl") ??
+        DEFAULT_TRANSCRIBE_SETTINGS.sttServerUrl;
+
+    const migratedLanguage =
+        (typeof data?.sttLanguage === "string" && data.sttLanguage.trim() ? data.sttLanguage.trim() : undefined) ??
+        readLegacyString(raw, "whisperLanguage") ??
+        DEFAULT_TRANSCRIBE_SETTINGS.sttLanguage;
+
+    let parallelRequestsFallback = DEFAULT_TRANSCRIBE_SETTINGS.sttParallelRequests;
+    const legacyParallel = readLegacyString(raw, "whisperParallelMode");
+    if (legacyParallel && /^[1-4]$/.test(legacyParallel)) {
+        parallelRequestsFallback = Number(legacyParallel);
+    }
+
     return {
         enabled: data?.enabled ?? DEFAULT_TRANSCRIBE_SETTINGS.enabled,
-        autoReopenCachedTranscript: data?.autoReopenCachedTranscript ?? DEFAULT_TRANSCRIBE_SETTINGS.autoReopenCachedTranscript,
+        autoReopenCachedTranscript:
+            data?.autoReopenCachedTranscript ?? DEFAULT_TRANSCRIBE_SETTINGS.autoReopenCachedTranscript,
         targetFolder: folder,
-        ytDlpPath: String(data?.ytDlpPath ?? DEFAULT_TRANSCRIBE_SETTINGS.ytDlpPath).trim() || DEFAULT_TRANSCRIBE_SETTINGS.ytDlpPath,
-        ffmpegPath: String(data?.ffmpegPath ?? DEFAULT_TRANSCRIBE_SETTINGS.ffmpegPath).trim() || DEFAULT_TRANSCRIBE_SETTINGS.ffmpegPath,
-        sttEngine,
-        whisperCliPath:
-            String(data?.whisperCliPath ?? DEFAULT_TRANSCRIBE_SETTINGS.whisperCliPath).trim() ||
-            DEFAULT_TRANSCRIBE_SETTINGS.whisperCliPath,
-        whisperModelPath: String(data?.whisperModelPath ?? "").trim(),
-        whisperServerUrl:
-            String(data?.whisperServerUrl ?? DEFAULT_TRANSCRIBE_SETTINGS.whisperServerUrl).trim() ||
-            DEFAULT_TRANSCRIBE_SETTINGS.whisperServerUrl,
-        whisperLanguage: String(data?.whisperLanguage ?? "auto").trim() || "auto",
-        whisperParallelMode,
-        fasterWhisperPythonPath:
-            String(data?.fasterWhisperPythonPath ?? DEFAULT_TRANSCRIBE_SETTINGS.fasterWhisperPythonPath).trim() ||
-            DEFAULT_TRANSCRIBE_SETTINGS.fasterWhisperPythonPath,
-        fasterWhisperModel:
-            String(data?.fasterWhisperModel ?? DEFAULT_TRANSCRIBE_SETTINGS.fasterWhisperModel).trim() ||
-            DEFAULT_TRANSCRIBE_SETTINGS.fasterWhisperModel,
-        fasterWhisperComputeType: computeType,
-        llmMode,
+        ytDlpPath:
+            String(data?.ytDlpPath ?? DEFAULT_TRANSCRIBE_SETTINGS.ytDlpPath).trim() ||
+            DEFAULT_TRANSCRIBE_SETTINGS.ytDlpPath,
+        ffmpegPath:
+            String(data?.ffmpegPath ?? DEFAULT_TRANSCRIBE_SETTINGS.ffmpegPath).trim() ||
+            DEFAULT_TRANSCRIBE_SETTINGS.ffmpegPath,
+        sttServerKind,
+        sttServerAutoManage: data?.sttServerAutoManage ?? DEFAULT_TRANSCRIBE_SETTINGS.sttServerAutoManage,
+        sttServerPath:
+            String(data?.sttServerPath ?? DEFAULT_TRANSCRIBE_SETTINGS.sttServerPath).trim() ||
+            DEFAULT_TRANSCRIBE_SETTINGS.sttServerPath,
+        sttModelPath: migratedModelPath,
+        sttVadModelPath: String(data?.sttVadModelPath ?? "").trim(),
+        sttServerUrl: migratedServerUrl,
+        sttLanguage: migratedLanguage,
+        sttParallelRequests: toInt(
+            data?.sttParallelRequests,
+            parallelRequestsFallback,
+            0,
+            4,
+        ),
+        sttUseMetadataPrompt: data?.sttUseMetadataPrompt ?? DEFAULT_TRANSCRIBE_SETTINGS.sttUseMetadataPrompt,
+        sttAudioNormalize: data?.sttAudioNormalize ?? DEFAULT_TRANSCRIBE_SETTINGS.sttAudioNormalize,
+        sttCustomGlossary: String(data?.sttCustomGlossary ?? "").trim(),
         llamaServerPath:
             String(data?.llamaServerPath ?? DEFAULT_TRANSCRIBE_SETTINGS.llamaServerPath).trim() ||
             DEFAULT_TRANSCRIBE_SETTINGS.llamaServerPath,
         llamaServerAutoManage: data?.llamaServerAutoManage ?? DEFAULT_TRANSCRIBE_SETTINGS.llamaServerAutoManage,
-        llamaCliPath:
-            String(data?.llamaCliPath ?? DEFAULT_TRANSCRIBE_SETTINGS.llamaCliPath).trim() ||
-            DEFAULT_TRANSCRIBE_SETTINGS.llamaCliPath,
         llamaModelPath: String(data?.llamaModelPath ?? "").trim(),
         llamaMtpMode,
         llamaMtpModelPath: String(data?.llamaMtpModelPath ?? "").trim(),
@@ -182,10 +204,20 @@ export function normalizeTranscribeSettings(
                 .replace(/\/+$/, "") || DEFAULT_TRANSCRIBE_SETTINGS.llamaServerUrl,
         llamaNgl: toInt(data?.llamaNgl, DEFAULT_TRANSCRIBE_SETTINGS.llamaNgl, 0, 999),
         llamaFlashAttn: data?.llamaFlashAttn ?? DEFAULT_TRANSCRIBE_SETTINGS.llamaFlashAttn,
+        llamaKvCacheQuant: data?.llamaKvCacheQuant ?? DEFAULT_TRANSCRIBE_SETTINGS.llamaKvCacheQuant,
         llamaContextSize: toInt(data?.llamaContextSize, DEFAULT_TRANSCRIBE_SETTINGS.llamaContextSize, 2048, 131072),
         llamaThreads: toInt(data?.llamaThreads, DEFAULT_TRANSCRIBE_SETTINGS.llamaThreads, 1, 128),
         highlightBatchSize: toInt(data?.highlightBatchSize, DEFAULT_TRANSCRIBE_SETTINGS.highlightBatchSize, 20, 200),
         highlightPrompt: String(data?.highlightPrompt ?? DEFAULT_HIGHLIGHT_PROMPT).trim() || DEFAULT_HIGHLIGHT_PROMPT,
+        captureInterestingImages:
+            data?.captureInterestingImages ?? DEFAULT_TRANSCRIBE_SETTINGS.captureInterestingImages,
+        llamaMmprojPath: String(data?.llamaMmprojPath ?? "").trim(),
+        maxInterestingImages: toInt(
+            data?.maxInterestingImages,
+            DEFAULT_TRANSCRIBE_SETTINGS.maxInterestingImages,
+            1,
+            20,
+        ),
     };
 }
 
@@ -275,7 +307,9 @@ export class TranscribeSettingsRenderer {
 
         new Setting(containerEl)
             .setName("Enable transcribe pipeline")
-            .setDesc("Pipeline order: yt-dlp → load Whisper (max) → unload Whisper → load llama-server (max) → unload LLM → notify done.")
+            .setDesc(
+                "Server-only VRAM-safe order: yt-dlp → parallel STT server (+ CPU frame scan) → unload STT → llama-server (highlights + VLM triage) → unload LLM.",
+            )
             .addToggle((toggle) =>
                 toggle.setValue(cfg.enabled).onChange(async (value) => {
                     cfg.enabled = value;
@@ -285,7 +319,9 @@ export class TranscribeSettingsRenderer {
 
         new Setting(containerEl)
             .setName("Auto-reopen cached transcript with note")
-            .setDesc("When opening a synthesis note whose transcript cache still exists, automatically reopen the right-pane Highlight Viewer.")
+            .setDesc(
+                "When opening a synthesis note whose transcript cache still exists, automatically reopen the right-pane transcript viewer.",
+            )
             .addToggle((toggle) =>
                 toggle.setValue(cfg.autoReopenCachedTranscript).onChange(async (value) => {
                     cfg.autoReopenCachedTranscript = value;
@@ -319,7 +355,7 @@ export class TranscribeSettingsRenderer {
 
         this.addFileBrowseSetting(containerEl, {
             name: "ffmpeg executable path",
-            desc: "Select ffmpeg.exe (passed to yt-dlp via --ffmpeg-location for 16 kHz mono WAV extraction).",
+            desc: "Select ffmpeg.exe (used for 16 kHz mono WAV extraction, silence splitting, and frame capture).",
             placeholder: "ffmpeg",
             value: cfg.ffmpegPath,
             dialogTitle: "Select ffmpeg executable",
@@ -331,228 +367,221 @@ export class TranscribeSettingsRenderer {
             onTest: () => testFfmpeg(cfg),
         });
 
-        containerEl.createEl("h4", { text: "Speech-to-text engine" });
+        containerEl.createEl("h4", { text: "Speech-to-text server" });
 
         new Setting(containerEl)
-            .setName("STT backend")
-            .setDesc("Choose whisper.cpp (CLI or server) or faster-whisper (CTranslate2).")
+            .setName("STT server kind")
+            .setDesc("Choose whisper-server (whisper.cpp) or an OpenAI-compatible /v1/audio/transcriptions server.")
             .addDropdown((dropdown) =>
                 dropdown
-                    .addOption("whisper-cli", "whisper.cpp (whisper-cli.exe)")
-                    .addOption("whisper-server", "whisper.cpp (whisper-server.exe)")
-                    .addOption("faster-whisper", "faster-whisper (Python / CTranslate2)")
-                    .setValue(cfg.sttEngine)
+                    .addOption("whisper-server", "whisper-server (whisper.cpp)")
+                    .addOption("openai-compatible", "OpenAI-compatible (/v1/audio/transcriptions)")
+                    .setValue(cfg.sttServerKind)
                     .onChange(async (value) => {
-                        cfg.sttEngine = value as SttEngineType;
+                        cfg.sttServerKind = value as SttServerKind;
                         await this.plugin.saveSettings();
                         rerender();
                     }),
             );
 
         new Setting(containerEl)
-            .setName("Parallel whisper workers")
-            .setDesc("Auto inspects free GPU VRAM (via nvidia-smi) to pick optimal whisper.cpp -p processors or faster-whisper batch size.")
+            .setName("Auto-start and unload STT server per job")
+            .setDesc("Start the STT server before transcription and terminate it immediately afterward to free 100% VRAM before llama-server.")
+            .addToggle((toggle) =>
+                toggle.setValue(cfg.sttServerAutoManage).onChange(async (value) => {
+                    cfg.sttServerAutoManage = value;
+                    await this.plugin.saveSettings();
+                    rerender();
+                }),
+            );
+
+        if (cfg.sttServerAutoManage) {
+            this.addFileBrowseSetting(containerEl, {
+                name: "STT server executable path",
+                desc: "Path to whisper-server or OpenAI-compatible ASR server executable.",
+                placeholder: "whisper-server",
+                value: cfg.sttServerPath,
+                dialogTitle: "Select STT server executable",
+                filters: EXE_FILTERS,
+                onChange: async (value) => {
+                    cfg.sttServerPath = value || DEFAULT_TRANSCRIBE_SETTINGS.sttServerPath;
+                    await this.plugin.saveSettings();
+                },
+                onTest: () => testSttServer(cfg),
+            });
+
+            this.addFileBrowseSetting(containerEl, {
+                name: "STT GGML/GGUF model path",
+                desc: "Path to ggml-large-v3-turbo-q8_0.bin, qwen3-asr-1.7b.gguf, or compatible model file.",
+                placeholder: "C:\\models\\ggml-large-v3-turbo-q8_0.bin",
+                value: cfg.sttModelPath,
+                dialogTitle: "Select STT model file",
+                filters: MODEL_FILTERS,
+                onChange: async (value) => {
+                    cfg.sttModelPath = value;
+                    await this.plugin.saveSettings();
+                },
+            });
+
+            if (cfg.sttServerKind === "whisper-server") {
+                this.addFileBrowseSetting(containerEl, {
+                    name: "Silero VAD model path (optional)",
+                    desc: "Optional Silero VAD GGML model passed via --vad --vad-model to reduce hallucinations on silence.",
+                    placeholder: "C:\\models\\ggml-silero-v5.1.2.bin",
+                    value: cfg.sttVadModelPath,
+                    dialogTitle: "Select Silero VAD GGML model",
+                    filters: MODEL_FILTERS,
+                    onChange: async (value) => {
+                        cfg.sttVadModelPath = value;
+                        await this.plugin.saveSettings();
+                    },
+                });
+            }
+        }
+
+        const sttUrlSetting = new Setting(containerEl)
+            .setName("STT server endpoint URL")
+            .setDesc("Inference endpoint (e.g. http://127.0.0.1:8178/inference or /v1/audio/transcriptions).")
+            .addText((text) => {
+                text.inputEl.addClass("wop-path-input");
+                return text
+                    .setPlaceholder("http://127.0.0.1:8178/inference")
+                    .setValue(cfg.sttServerUrl)
+                    .onChange(async (value) => {
+                        cfg.sttServerUrl = value.trim() || DEFAULT_TRANSCRIBE_SETTINGS.sttServerUrl;
+                        await this.plugin.saveSettings();
+                    });
+            });
+
+        if (!cfg.sttServerAutoManage) {
+            sttUrlSetting.addButton((btn) =>
+                btn.setButtonText("Test").onClick(() => {
+                    this.runTestWithButton(btn.buttonEl, () => testSttServer(cfg));
+                }),
+            );
+        }
+
+        new Setting(containerEl)
+            .setName("Parallel STT requests")
+            .setDesc("Auto inspects free GPU VRAM (via nvidia-smi) with an 8 GB VRAM safe cap (1–4 chunks in parallel).")
             .addDropdown((dropdown) =>
                 dropdown
-                    .addOption("auto", "Auto (optimal VRAM)")
-                    .addOption("1", "1 worker (lowest VRAM)")
-                    .addOption("2", "2 parallel workers")
-                    .addOption("3", "3 parallel workers")
-                    .addOption("4", "4 parallel workers (max speed)")
-                    .setValue(cfg.whisperParallelMode)
+                    .addOption("0", "Auto (VRAM-aware, 1–4)")
+                    .addOption("1", "1 request (lowest VRAM)")
+                    .addOption("2", "2 parallel requests")
+                    .addOption("3", "3 parallel requests")
+                    .addOption("4", "4 parallel requests (max speed)")
+                    .setValue(String(cfg.sttParallelRequests))
                     .onChange(async (value) => {
-                        cfg.whisperParallelMode = value as WhisperParallelMode;
+                        cfg.sttParallelRequests = toInt(value, 0, 0, 4);
                         await this.plugin.saveSettings();
                     }),
             );
-
-        if (cfg.sttEngine === "whisper-cli") {
-            this.addFileBrowseSetting(containerEl, {
-                name: "whisper-cli executable path",
-                desc: "Test verifies both whisper-cli executable and the configured GGML/GGUF model file.",
-                placeholder: "C:\\path\\to\\whisper-cli.exe",
-                value: cfg.whisperCliPath,
-                dialogTitle: "Select whisper-cli executable",
-                filters: EXE_FILTERS,
-                onChange: async (value) => {
-                    cfg.whisperCliPath = value || DEFAULT_TRANSCRIBE_SETTINGS.whisperCliPath;
-                    await this.plugin.saveSettings();
-                },
-                onTest: () => testWhisperCli(cfg),
-            });
-
-            this.addFileBrowseSetting(containerEl, {
-                name: "whisper GGML/GGUF model path",
-                desc: "Path to ggml-large-v3-turbo.bin or compatible model file.",
-                placeholder: "C:\\models\\ggml-large-v3-turbo.bin",
-                value: cfg.whisperModelPath,
-                dialogTitle: "Select whisper GGML/GGUF model",
-                filters: MODEL_FILTERS,
-                onChange: async (value) => {
-                    cfg.whisperModelPath = value;
-                    await this.plugin.saveSettings();
-                },
-            });
-        } else if (cfg.sttEngine === "whisper-server") {
-            new Setting(containerEl)
-                .setName("whisper-server inference URL")
-                .addText((text) => {
-                    text.inputEl.addClass("wop-path-input");
-                    return text
-                        .setPlaceholder("http://127.0.0.1:8081/inference")
-                        .setValue(cfg.whisperServerUrl)
-                        .onChange(async (value) => {
-                            cfg.whisperServerUrl = value.trim() || DEFAULT_TRANSCRIBE_SETTINGS.whisperServerUrl;
-                            await this.plugin.saveSettings();
-                        });
-                })
-                .addButton((btn) =>
-                    btn.setButtonText("Test").onClick(() => {
-                        this.runTestWithButton(btn.buttonEl, () => testWhisperServer(cfg));
-                    }),
-                );
-        } else {
-            this.addFileBrowseSetting(containerEl, {
-                name: "Python executable path",
-                desc: "Python environment where faster-whisper is installed. Test verifies package and CUDA devices.",
-                placeholder: "python",
-                value: cfg.fasterWhisperPythonPath,
-                dialogTitle: "Select Python executable",
-                filters: EXE_FILTERS,
-                onChange: async (value) => {
-                    cfg.fasterWhisperPythonPath = value || DEFAULT_TRANSCRIBE_SETTINGS.fasterWhisperPythonPath;
-                    await this.plugin.saveSettings();
-                },
-                onTest: () => testFasterWhisper(cfg),
-            });
-
-            new Setting(containerEl)
-                .setName("faster-whisper model")
-                .addText((text) =>
-                    text
-                        .setPlaceholder("large-v3-turbo")
-                        .setValue(cfg.fasterWhisperModel)
-                        .onChange(async (value) => {
-                            cfg.fasterWhisperModel = value.trim() || DEFAULT_TRANSCRIBE_SETTINGS.fasterWhisperModel;
-                            await this.plugin.saveSettings();
-                        }),
-                );
-
-            new Setting(containerEl)
-                .setName("Compute type")
-                .addDropdown((dropdown) =>
-                    dropdown
-                        .addOption("float16", "float16 (NVIDIA Tensor Cores)")
-                        .addOption("int8_float16", "int8_float16")
-                        .addOption("int8", "int8")
-                        .setValue(cfg.fasterWhisperComputeType)
-                        .onChange(async (value) => {
-                            cfg.fasterWhisperComputeType = value as "float16" | "int8" | "int8_float16";
-                            await this.plugin.saveSettings();
-                        }),
-                );
-        }
 
         new Setting(containerEl)
             .setName("Language code")
-            .setDesc("Use 'auto' for automatic multilingual detection, or ISO code (e.g. en, vi, ja).")
+            .setDesc("Use 'auto' for automatic multilingual detection, or an ISO code (e.g. en, vi, ja).")
             .addText((text) =>
                 text
                     .setPlaceholder("auto")
-                    .setValue(cfg.whisperLanguage)
+                    .setValue(cfg.sttLanguage)
                     .onChange(async (value) => {
-                        cfg.whisperLanguage = value.trim() || "auto";
+                        cfg.sttLanguage = value.trim() || "auto";
                         await this.plugin.saveSettings();
                     }),
             );
-
-        containerEl.createEl("h4", { text: "Highlighting engine (llama.cpp)" });
 
         new Setting(containerEl)
-            .setName("llama.cpp execution mode")
-            .setDesc("Recommended: llama-server loads the GGUF once after Whisper unloads, scores all batches with MTP, then unloads completely.")
-            .addDropdown((dropdown) =>
-                dropdown
-                    .addOption("llama-server", "llama-server.exe (Recommended, MTP + auto unload)")
-                    .addOption("llama-cli", "llama-cli.exe (Legacy subprocess)")
-                    .setValue(cfg.llmMode)
-                    .onChange(async (value) => {
-                        cfg.llmMode = value as LlmEngineMode;
-                        await this.plugin.saveSettings();
-                        rerender();
-                    }),
+            .setName("Normalize audio before STT")
+            .setDesc("Apply ffmpeg highpass (80 Hz) and EBU R128 loudnorm during audio extraction for cleaner recognition.")
+            .addToggle((toggle) =>
+                toggle.setValue(cfg.sttAudioNormalize).onChange(async (value) => {
+                    cfg.sttAudioNormalize = value;
+                    await this.plugin.saveSettings();
+                }),
             );
 
-        if (cfg.llmMode === "llama-server") {
-            new Setting(containerEl)
-                .setName("Auto-start & unload llama-server per job")
-                .setDesc("Start llama-server.exe only after Whisper unloads, then terminate its process tree when highlighting completes.")
-                .addToggle((toggle) =>
-                    toggle.setValue(cfg.llamaServerAutoManage).onChange(async (value) => {
-                        cfg.llamaServerAutoManage = value;
+        new Setting(containerEl)
+            .setName("Use video metadata prompt")
+            .setDesc("Pass video title, channel, and top tags as the STT initial prompt to improve proper-noun accuracy.")
+            .addToggle((toggle) =>
+                toggle.setValue(cfg.sttUseMetadataPrompt).onChange(async (value) => {
+                    cfg.sttUseMetadataPrompt = value;
+                    await this.plugin.saveSettings();
+                }),
+            );
+
+        new Setting(containerEl)
+            .setName("Custom STT glossary")
+            .setDesc("Optional comma-separated domain terms or proper nouns appended to the STT initial prompt.")
+            .addText((text) => {
+                text.inputEl.addClass("wop-path-input");
+                return text
+                    .setPlaceholder("Obsidian, Gemma, CUDA, LoRA")
+                    .setValue(cfg.sttCustomGlossary)
+                    .onChange(async (value) => {
+                        cfg.sttCustomGlossary = value.trim();
                         await this.plugin.saveSettings();
-                        rerender();
-                    }),
-                );
+                    });
+            });
 
-            if (cfg.llamaServerAutoManage) {
-                this.addFileBrowseSetting(containerEl, {
-                    name: "llama-server executable path",
-                    desc: "Path to llama-server.exe. Loaded at max GPU layers after Whisper finishes and killed immediately after.",
-                    placeholder: "C:\\path\\to\\llama-server.exe",
-                    value: cfg.llamaServerPath,
-                    dialogTitle: "Select llama-server executable",
-                    filters: EXE_FILTERS,
-                    onChange: async (value) => {
-                        cfg.llamaServerPath = value || DEFAULT_TRANSCRIBE_SETTINGS.llamaServerPath;
-                        await this.plugin.saveSettings();
-                    },
-                    onTest: () => testLlamaServer(cfg),
-                });
-            }
+        containerEl.createEl("h4", { text: "Highlighting and vision engine (llama-server)" });
 
-            const urlSetting = new Setting(containerEl)
-                .setName("llama-server base URL")
-                .setDesc("Host and port bound when auto-started (or used directly if auto-manage is off).")
-                .addText((text) => {
-                    text.inputEl.addClass("wop-path-input");
-                    return text
-                        .setPlaceholder("http://127.0.0.1:8080")
-                        .setValue(cfg.llamaServerUrl)
-                        .onChange(async (value) => {
-                            cfg.llamaServerUrl =
-                                value.trim().replace(/\/+$/, "") || DEFAULT_TRANSCRIBE_SETTINGS.llamaServerUrl;
-                            await this.plugin.saveSettings();
-                        });
-                });
+        new Setting(containerEl)
+            .setName("Auto-start and unload llama-server per job")
+            .setDesc("Start llama-server only after STT unloads, then terminate its process tree when highlighting and vision triage complete.")
+            .addToggle((toggle) =>
+                toggle.setValue(cfg.llamaServerAutoManage).onChange(async (value) => {
+                    cfg.llamaServerAutoManage = value;
+                    await this.plugin.saveSettings();
+                    rerender();
+                }),
+            );
 
-            if (!cfg.llamaServerAutoManage) {
-                urlSetting.addButton((btn) =>
-                    btn.setButtonText("Test").onClick(() => {
-                        this.runTestWithButton(btn.buttonEl, () => testLlamaServer(cfg));
-                    }),
-                );
-            }
-        } else {
+        if (cfg.llamaServerAutoManage) {
             this.addFileBrowseSetting(containerEl, {
-                name: "llama-cli executable path",
-                placeholder: "C:\\path\\to\\llama-cli.exe",
-                value: cfg.llamaCliPath,
-                dialogTitle: "Select llama-cli executable",
+                name: "llama-server executable path",
+                desc: "Path to llama-server.exe. Loaded at max GPU layers after STT finishes and killed immediately after.",
+                placeholder: "C:\\path\\to\\llama-server.exe",
+                value: cfg.llamaServerPath,
+                dialogTitle: "Select llama-server executable",
                 filters: EXE_FILTERS,
                 onChange: async (value) => {
-                    cfg.llamaCliPath = value || DEFAULT_TRANSCRIBE_SETTINGS.llamaCliPath;
+                    cfg.llamaServerPath = value || DEFAULT_TRANSCRIBE_SETTINGS.llamaServerPath;
                     await this.plugin.saveSettings();
                 },
-                onTest: () => testLlamaCli(cfg),
+                onTest: () => testLlamaServer(cfg),
             });
         }
 
-        if (cfg.llmMode === "llama-cli" || cfg.llamaServerAutoManage) {
+        const urlSetting = new Setting(containerEl)
+            .setName("llama-server base URL")
+            .setDesc("Host and port bound when auto-started (or used directly if auto-manage is off).")
+            .addText((text) => {
+                text.inputEl.addClass("wop-path-input");
+                return text
+                    .setPlaceholder("http://127.0.0.1:8080")
+                    .setValue(cfg.llamaServerUrl)
+                    .onChange(async (value) => {
+                        cfg.llamaServerUrl =
+                            value.trim().replace(/\/+$/, "") || DEFAULT_TRANSCRIBE_SETTINGS.llamaServerUrl;
+                        await this.plugin.saveSettings();
+                    });
+            });
+
+        if (!cfg.llamaServerAutoManage) {
+            urlSetting.addButton((btn) =>
+                btn.setButtonText("Test").onClick(() => {
+                    this.runTestWithButton(btn.buttonEl, () => testLlamaServer(cfg));
+                }),
+            );
+        }
+
+        if (cfg.llamaServerAutoManage) {
             this.addFileBrowseSetting(containerEl, {
                 name: "Main GGUF model path",
-                desc: "Path to the GGUF model used by llama-server / llama-cli.",
-                placeholder: "C:\\models\\model-q4_k_m.gguf",
+                desc: "Path to the GGUF model used by llama-server.",
+                placeholder: "C:\\models\\gemma-4-q4_k_m.gguf",
                 value: cfg.llamaModelPath,
                 dialogTitle: "Select main GGUF model",
                 filters: MODEL_FILTERS,
@@ -561,9 +590,7 @@ export class TranscribeSettingsRenderer {
                     await this.plugin.saveSettings();
                 },
             });
-        }
 
-        if (cfg.llmMode === "llama-server" && cfg.llamaServerAutoManage) {
             new Setting(containerEl)
                 .setName("MTP (multi-token prediction) mode")
                 .setDesc("Choose whether MTP weights are built into the main GGUF or loaded from a separate GGUF file.")
@@ -613,68 +640,78 @@ export class TranscribeSettingsRenderer {
                         return text;
                     });
             }
+
+            new Setting(containerEl)
+                .setName("GPU layers (-ngl)")
+                .addText((text) => {
+                    text.setValue(String(cfg.llamaNgl)).onChange(async (value) => {
+                        if (!value.trim()) {
+                            return;
+                        }
+                        cfg.llamaNgl = toInt(value, 999, 0, 999);
+                        await this.plugin.saveSettings();
+                    });
+                    text.inputEl.addEventListener("blur", () => {
+                        text.setValue(String(cfg.llamaNgl));
+                    });
+                    return text;
+                });
+
+            new Setting(containerEl)
+                .setName("Flash attention (-fa on)")
+                .addToggle((toggle) =>
+                    toggle.setValue(cfg.llamaFlashAttn).onChange(async (value) => {
+                        cfg.llamaFlashAttn = value;
+                        await this.plugin.saveSettings();
+                    }),
+                );
+
+            new Setting(containerEl)
+                .setName("Quantize KV cache (q8_0)")
+                .setDesc("Passes --cache-type-k q8_0 --cache-type-v q8_0 to save ~1–1.5 GB VRAM on 8 GB GPUs.")
+                .addToggle((toggle) =>
+                    toggle.setValue(cfg.llamaKvCacheQuant).onChange(async (value) => {
+                        cfg.llamaKvCacheQuant = value;
+                        await this.plugin.saveSettings();
+                    }),
+                );
+
+            new Setting(containerEl)
+                .setName("Context window (-c)")
+                .addText((text) => {
+                    text.setValue(String(cfg.llamaContextSize)).onChange(async (value) => {
+                        if (!value.trim()) {
+                            return;
+                        }
+                        cfg.llamaContextSize = toInt(value, 16384, 2048, 131072);
+                        await this.plugin.saveSettings();
+                    });
+                    text.inputEl.addEventListener("blur", () => {
+                        text.setValue(String(cfg.llamaContextSize));
+                    });
+                    return text;
+                });
+
+            new Setting(containerEl)
+                .setName("CPU physical threads (-t)")
+                .addText((text) => {
+                    text.setValue(String(cfg.llamaThreads)).onChange(async (value) => {
+                        if (!value.trim()) {
+                            return;
+                        }
+                        cfg.llamaThreads = toInt(value, 8, 1, 128);
+                        await this.plugin.saveSettings();
+                    });
+                    text.inputEl.addEventListener("blur", () => {
+                        text.setValue(String(cfg.llamaThreads));
+                    });
+                    return text;
+                });
         }
 
         new Setting(containerEl)
-            .setName("GPU layers (-ngl)")
-            .addText((text) => {
-                text.setValue(String(cfg.llamaNgl)).onChange(async (value) => {
-                    if (!value.trim()) {
-                        return;
-                    }
-                    cfg.llamaNgl = toInt(value, 999, 0, 999);
-                    await this.plugin.saveSettings();
-                });
-                text.inputEl.addEventListener("blur", () => {
-                    text.setValue(String(cfg.llamaNgl));
-                });
-                return text;
-            });
-
-        new Setting(containerEl)
-            .setName("Flash attention (-fa on)")
-            .addToggle((toggle) =>
-                toggle.setValue(cfg.llamaFlashAttn).onChange(async (value) => {
-                    cfg.llamaFlashAttn = value;
-                    await this.plugin.saveSettings();
-                }),
-            );
-
-        new Setting(containerEl)
-            .setName("Context window (-c)")
-            .addText((text) => {
-                text.setValue(String(cfg.llamaContextSize)).onChange(async (value) => {
-                    if (!value.trim()) {
-                        return;
-                    }
-                    cfg.llamaContextSize = toInt(value, 16384, 2048, 131072);
-                    await this.plugin.saveSettings();
-                });
-                text.inputEl.addEventListener("blur", () => {
-                    text.setValue(String(cfg.llamaContextSize));
-                });
-                return text;
-            });
-
-        new Setting(containerEl)
-            .setName("CPU physical threads (-t)")
-            .addText((text) => {
-                text.setValue(String(cfg.llamaThreads)).onChange(async (value) => {
-                    if (!value.trim()) {
-                        return;
-                    }
-                    cfg.llamaThreads = toInt(value, 8, 1, 128);
-                    await this.plugin.saveSettings();
-                });
-                text.inputEl.addEventListener("blur", () => {
-                    text.setValue(String(cfg.llamaThreads));
-                });
-                return text;
-            });
-
-        new Setting(containerEl)
             .setName("Highlight batch size (sentences)")
-            .setDesc("Number of sentences scored per llama.cpp batch (50–100 recommended).")
+            .setDesc("Number of sentences scored per llama-server batch (50–100 recommended).")
             .addText((text) => {
                 text.setValue(String(cfg.highlightBatchSize)).onChange(async (value) => {
                     if (!value.trim()) {
@@ -691,7 +728,7 @@ export class TranscribeSettingsRenderer {
 
         new Setting(containerEl)
             .setName("Extraction prompt")
-            .setDesc("Structured prompt sent to llama.cpp to return a JSON array of line IDs.")
+            .setDesc("Structured prompt sent to llama-server to return a JSON array of line IDs.")
             .addTextArea((area) => {
                 area.inputEl.rows = 4;
                 area.inputEl.addClass("wop-prompt-textarea");
@@ -700,5 +737,50 @@ export class TranscribeSettingsRenderer {
                     await this.plugin.saveSettings();
                 });
             });
+
+        containerEl.createEl("h4", { text: "Visual frame capture (Gemma 4 VLM)" });
+
+        new Setting(containerEl)
+            .setName("Capture interesting visual frames")
+            .setDesc("Extract scene-change frames on CPU in parallel with STT and triage plots, diagrams, equations, code, and slides using Gemma 4 VLM.")
+            .addToggle((toggle) =>
+                toggle.setValue(cfg.captureInterestingImages).onChange(async (value) => {
+                    cfg.captureInterestingImages = value;
+                    await this.plugin.saveSettings();
+                    rerender();
+                }),
+            );
+
+        if (cfg.captureInterestingImages) {
+            this.addFileBrowseSetting(containerEl, {
+                name: "Vision projector (mmproj) GGUF path",
+                desc: "Multimodal projector GGUF passed via --mmproj to llama-server when visual frame capture is enabled.",
+                placeholder: "C:\\models\\mmproj-gemma-4-f16.gguf",
+                value: cfg.llamaMmprojPath,
+                dialogTitle: "Select mmproj GGUF file",
+                filters: GGUF_FILTERS,
+                onChange: async (value) => {
+                    cfg.llamaMmprojPath = value;
+                    await this.plugin.saveSettings();
+                },
+            });
+
+            new Setting(containerEl)
+                .setName("Max interesting images")
+                .setDesc("Maximum number of VLM-approved frames kept per video (1–20).")
+                .addText((text) => {
+                    text.setValue(String(cfg.maxInterestingImages)).onChange(async (value) => {
+                        if (!value.trim()) {
+                            return;
+                        }
+                        cfg.maxInterestingImages = toInt(value, 8, 1, 20);
+                        await this.plugin.saveSettings();
+                    });
+                    text.inputEl.addEventListener("blur", () => {
+                        text.setValue(String(cfg.maxInterestingImages));
+                    });
+                    return text;
+                });
+        }
     }
 }

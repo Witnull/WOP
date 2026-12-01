@@ -1041,3 +1041,79 @@
     width: 11px;
     height: 11px;
 }
+
+/* Transcribe Review View — Inline Interesting Images */
+.wop-tr-frames {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 8px;
+}
+
+.wop-tr-frame-card {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px;
+    border: 1px solid var(--background-modifier-border);
+    border-radius: 6px;
+    background: var(--background-secondary);
+}
+
+.wop-tr-frame-img {
+    display: block;
+    width: 100%;
+    max-height: 260px;
+    object-fit: contain;
+    border-radius: 4px;
+    background: var(--background-primary);
+}
+
+.wop-tr-frame-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.wop-tr-frame-badges {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.wop-tr-frame-kind {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: var(--interactive-accent);
+    color: var(--text-on-accent);
+}
+
+.wop-tr-frame-ts {
+    font-family: var(--font-monospace);
+    font-size: 11px;
+    color: var(--text-muted);
+}
+
+.wop-tr-frame-caption {
+    font-size: 12.5px;
+    line-height: 1.45;
+    color: var(--text-normal);
+}
+
+.wop-tr-insert-img-btn {
+    font-size: 12px;
+    padding: 2px 8px;
+}
+
+/* Per-note encrypt header actions */
+.wop-per-note-encrypt-header-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin-right: 4px;
+}

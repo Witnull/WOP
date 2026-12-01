@@ -32,15 +32,52 @@ export interface PipelineProgressEvent {
     title?: string;
 }
 
+export interface CapturedFrameResult {
+    tempFilePath: string;
+    timestampSec: number;
+    kind: string;
+    caption: string;
+}
+
 export interface PipelineResult {
     title: string;
     segments: TranscriptSegment[];
+    frames: CapturedFrameResult[];
 }
 
 export interface ExecutableTestResult {
     ok: boolean;
     message: string;
 }
+
+interface VideoMetadata {
+    title: string;
+    channel: string;
+    tags: string[];
+    description: string;
+    initialPrompt: string;
+}
+
+interface AudioChunk {
+    filePath: string;
+    startSec: number;
+    endSec: number;
+    nominalStartSec: number;
+    nominalEndSec: number;
+}
+
+interface RawFrameCandidate {
+    filePath: string;
+    timestampSec: number;
+}
+
+interface VlmTriageDecision {
+    interesting: boolean;
+    kind: string;
+    caption: string;
+}
+
+const VALID_FRAME_KINDS = new Set(["plot", "diagram", "equation", "code", "slide", "concept"]);
 
 export function formatTimestamp(seconds: number): string {
     const safe = Math.max(0, Math.floor(seconds));
@@ -49,19 +86,6 @@ export function formatTimestamp(seconds: number): string {
     const secs = safe % 60;
     const pad = (n: number): string => String(n).padStart(2, "0");
     return hrs > 0 ? `${pad(hrs)}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
-}
-
-function parseWhisperTimeToSec(raw: string): number {
-    const clean = raw.trim().replace(",", ".");
-    const parts = clean.split(":").map(Number);
-    if (parts.length === 3 && parts.every((n) => Number.isFinite(n))) {
-        return (parts[0] ?? 0) * 3600 + (parts[1] ?? 0) * 60 + (parts[2] ?? 0);
-    }
-    if (parts.length === 2 && parts.every((n) => Number.isFinite(n))) {
-        return (parts[0] ?? 0) * 60 + (parts[1] ?? 0);
-    }
-    const asNum = Number(clean);
-    return Number.isFinite(asNum) ? asNum : 0;
 }
 
 export function parseHighlightedIds(rawText: string): Set<number> {
@@ -132,6 +156,47 @@ export function parseHighlightedIds(rawText: string): Set<number> {
     return ids;
 }
 
+function parseVlmTriageJson(rawText: string): VlmTriageDecision | null {
+    const cleaned = rawText
+        .replace(/<think>[\s\S]*?<\/think>/gi, "")
+        .replace(/<think>[\s\S]*$/gi, "")
+        .replace(/```(?:json)?\s*/gi, "")
+        .replace(/```/g, "")
+        .trim();
+
+    if (!cleaned) {
+        return null;
+    }
+
+    const tryParse = (candidate: string): VlmTriageDecision | null => {
+        try {
+            const parsed = JSON.parse(candidate) as Record<string, unknown>;
+            if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+                return null;
+            }
+            const interesting = parsed.interesting === true;
+            const rawKind = typeof parsed.kind === "string" ? parsed.kind.trim().toLowerCase() : "none";
+            const kind = VALID_FRAME_KINDS.has(rawKind) ? rawKind : "none";
+            const caption = typeof parsed.caption === "string" ? parsed.caption.replace(/\s+/g, " ").trim() : "";
+            return { interesting: interesting && kind !== "none", kind, caption };
+        } catch {
+            return null;
+        }
+    };
+
+    const direct = tryParse(cleaned);
+    if (direct !== null) {
+        return direct;
+    }
+
+    const start = cleaned.indexOf("{");
+    const end = cleaned.lastIndexOf("}");
+    if (start >= 0 && end > start) {
+        return tryParse(cleaned.slice(start, end + 1));
+    }
+    return null;
+}
+
 function spawnCommand(
     command: string,
     args: string[],
@@ -157,17 +222,23 @@ function spawnCommand(
     });
 }
 
-function resolveLlamaServerEndpoint(rawUrl: string): { host: string; port: string; baseUrl: string } {
-    const trimmed = rawUrl.trim() || "http://127.0.0.1:8080";
+function resolveServerEndpoint(
+    rawUrl: string,
+    defaultUrl: string,
+    defaultPort: string,
+): { host: string; port: string; baseUrl: string; fullUrl: string } {
+    const trimmed = rawUrl.trim() || defaultUrl;
     const parsed = new URL(trimmed);
     const protocol = parsed.protocol || "http:";
     const host = parsed.hostname || "127.0.0.1";
-    const port = parsed.port || "8080";
+    const port = parsed.port || defaultPort;
     const hostForUrl = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+    const baseUrl = `${protocol}//${hostForUrl}:${port}`;
     return {
         host,
         port,
-        baseUrl: `${protocol}//${hostForUrl}:${port}`,
+        baseUrl,
+        fullUrl: parsed.toString(),
     };
 }
 
@@ -196,7 +267,7 @@ function isFatalHighlightError(err: unknown): boolean {
 
 /**
  * Forcefully terminates a spawned process AND its entire child tree (critical on Windows
- * to release CUDA VRAM held by llama-server / whisper-cli / Python faster-whisper).
+ * to release CUDA VRAM held by whisper-server / llama-server).
  */
 export function killProcessTree(
     child: ChildProcess | null | undefined,
@@ -338,6 +409,57 @@ function runQuickCommand(
     });
 }
 
+function runQuickCommandBinary(
+    command: string,
+    args: string[],
+    timeoutMs = 10000,
+): Promise<{ code: number | null; stdout: Buffer; stderr: string }> {
+    return new Promise((resolve, reject) => {
+        const child = spawnCommand(command, args, { stdio: ["ignore", "pipe", "pipe"] });
+        const chunks: Buffer[] = [];
+        let stderr = "";
+        let settled = false;
+
+        const finalizeKill = async (): Promise<void> => {
+            await killProcessTree(child, true);
+        };
+
+        const timer = setTimeout(() => {
+            if (!settled) {
+                settled = true;
+                void finalizeKill().finally(() => {
+                    reject(new Error(`Timed out running "${command}".`));
+                });
+            }
+        }, timeoutMs);
+
+        child.stdout?.on("data", (chunk: Buffer) => {
+            chunks.push(chunk);
+        });
+        child.stderr?.on("data", (chunk: Buffer) => {
+            stderr += chunk.toString("utf8");
+        });
+        child.on("error", (err) => {
+            if (!settled) {
+                settled = true;
+                clearTimeout(timer);
+                void finalizeKill().finally(() => {
+                    reject(new Error(formatSpawnError(command, err)));
+                });
+            }
+        });
+        child.on("close", (code) => {
+            if (!settled) {
+                settled = true;
+                clearTimeout(timer);
+                void finalizeKill().finally(() => {
+                    resolve({ code, stdout: Buffer.concat(chunks), stderr });
+                });
+            }
+        });
+    });
+}
+
 async function fileExists(filePath: string): Promise<boolean> {
     if (!filePath.trim()) {
         return false;
@@ -363,7 +485,7 @@ async function detectFreeVramMiB(): Promise<number | null> {
         if (res.code !== 0) {
             return null;
         }
-        const firstLine = res.stdout.trim().split(/\r?\n/)[0]?.trim();
+        const firstLine = res.stdout.trim().split(/\r?\n/)[0]?.trim() ?? "";
         const mib = Number(firstLine);
         return Number.isFinite(mib) && mib > 0 ? mib : null;
     } catch {
@@ -371,26 +493,22 @@ async function detectFreeVramMiB(): Promise<number | null> {
     }
 }
 
-async function resolveWhisperParallelWorkers(settings: TranscribeSettings): Promise<{
-    workers: number;
-    batchSize: number;
-}> {
-    if (settings.whisperParallelMode !== "auto") {
-        const manual = Math.max(1, Math.min(4, Number(settings.whisperParallelMode) || 1));
-        return { workers: manual, batchSize: manual * 8 };
+async function resolveSttParallelWorkers(settings: TranscribeSettings): Promise<number> {
+    if (settings.sttParallelRequests > 0) {
+        return Math.max(1, Math.min(4, Math.floor(settings.sttParallelRequests)));
     }
 
     const freeMiB = await detectFreeVramMiB();
     if (freeMiB === null || freeMiB < 4096) {
-        return { workers: 1, batchSize: 8 };
+        return 1;
     }
     if (freeMiB < 7680) {
-        return { workers: 2, batchSize: 16 };
+        return 2;
     }
     if (freeMiB < 11500) {
-        return { workers: 3, batchSize: 24 };
+        return 3;
     }
-    return { workers: 4, batchSize: 32 };
+    return 4;
 }
 
 export async function testYtDlp(settings: TranscribeSettings): Promise<ExecutableTestResult> {
@@ -411,54 +529,57 @@ export async function testFfmpeg(settings: TranscribeSettings): Promise<Executab
     return { ok: true, message: line.slice(0, 72) };
 }
 
-export async function testWhisperCli(settings: TranscribeSettings): Promise<ExecutableTestResult> {
-    if (!settings.whisperCliPath) {
-        return { ok: false, message: "whisper-cli path is empty." };
+export async function testSttServer(settings: TranscribeSettings): Promise<ExecutableTestResult> {
+    const workers = await resolveSttParallelWorkers(settings);
+    if (settings.sttServerAutoManage) {
+        if (!settings.sttServerPath.trim()) {
+            return { ok: false, message: "STT server executable path is empty." };
+        }
+        const res = await runQuickCommand(settings.sttServerPath, ["--help"]);
+        const combined = `${res.stdout}\n${res.stderr}`.toLowerCase();
+        if (res.code !== 0 && !combined.includes("usage") && !combined.includes("port") && !combined.includes("host")) {
+            return { ok: false, message: `STT server failed: ${res.stderr.trim() || `exit ${String(res.code)}`}` };
+        }
+        if (!settings.sttModelPath.trim()) {
+            return { ok: false, message: "STT server binary OK, but model path is empty." };
+        }
+        if (!(await fileExists(settings.sttModelPath))) {
+            return { ok: false, message: `STT model file not found: ${settings.sttModelPath}` };
+        }
+        const parts = [
+            `${settings.sttServerKind} binary OK`,
+            `model=${path.basename(settings.sttModelPath)}`,
+            `${workers}x parallel`,
+        ];
+        if (settings.sttServerKind === "whisper-server" && settings.sttVadModelPath.trim()) {
+            if (!(await fileExists(settings.sttVadModelPath))) {
+                return { ok: false, message: `Silero VAD model not found: ${settings.sttVadModelPath}` };
+            }
+            parts.push(`VAD=${path.basename(settings.sttVadModelPath)}`);
+        }
+        return { ok: true, message: parts.join(" • ") };
     }
-    const res = await runQuickCommand(settings.whisperCliPath, ["--help"]);
-    if (res.code !== 0 && !res.stdout.includes("usage") && !res.stderr.includes("usage")) {
-        return { ok: false, message: `whisper-cli failed: ${res.stderr.trim() || `exit ${String(res.code)}`}` };
-    }
-    if (!settings.whisperModelPath) {
-        return { ok: false, message: "whisper-cli OK, but model path is empty." };
-    }
-    if (!(await fileExists(settings.whisperModelPath))) {
-        return { ok: false, message: `Model file not found: ${settings.whisperModelPath}` };
-    }
-    const { workers } = await resolveWhisperParallelWorkers(settings);
-    return {
-        ok: true,
-        message: `whisper-cli & ${path.basename(settings.whisperModelPath)} ready (${workers} parallel worker${workers > 1 ? "s" : ""}).`,
-    };
-}
 
-export async function testWhisperServer(settings: TranscribeSettings): Promise<ExecutableTestResult> {
-    const target = settings.whisperServerUrl.trim();
+    const target = settings.sttServerUrl.trim();
     if (!target) {
-        return { ok: false, message: "whisper-server URL is empty." };
+        return { ok: false, message: "STT server URL is empty." };
     }
     const origin = new URL(target).origin;
-    const res = await requestUrl({ url: `${origin}/`, method: "GET", throw: false });
-    if (res.status >= 200 && res.status < 500) {
-        return { ok: true, message: `whisper-server reachable at ${origin} (HTTP ${res.status}).` };
+    const healthRes = await requestUrl({ url: `${origin}/health`, method: "GET", throw: false });
+    if (healthRes.status >= 200 && healthRes.status < 500) {
+        return {
+            ok: true,
+            message: `STT server reachable at ${origin} (HTTP ${healthRes.status}, ${workers}x parallel).`,
+        };
     }
-    return { ok: false, message: `whisper-server unreachable at ${origin} (HTTP ${res.status}).` };
-}
-
-export async function testFasterWhisper(settings: TranscribeSettings): Promise<ExecutableTestResult> {
-    const checkScript = [
-        "import gc, faster_whisper, ctranslate2",
-        "cuda = ctranslate2.get_cuda_device_count()",
-        "print(f'faster-whisper {faster_whisper.__version__}, CUDA GPUs: {cuda}')",
-        "gc.collect()",
-    ].join("; ");
-
-    const res = await runQuickCommand(settings.fasterWhisperPythonPath, ["-c", checkScript], 20000);
-    if (res.code !== 0) {
-        return { ok: false, message: res.stderr.trim().slice(-240) || `Python exited with ${String(res.code)}` };
+    const rootRes = await requestUrl({ url: `${origin}/`, method: "GET", throw: false });
+    if (rootRes.status >= 200 && rootRes.status < 500) {
+        return {
+            ok: true,
+            message: `STT server reachable at ${origin} (HTTP ${rootRes.status}, ${workers}x parallel).`,
+        };
     }
-    const { batchSize } = await resolveWhisperParallelWorkers(settings);
-    return { ok: true, message: `${res.stdout.trim() || "faster-whisper OK"} (batch=${batchSize})` };
+    return { ok: false, message: `STT server unreachable at ${origin} (HTTP ${rootRes.status}).` };
 }
 
 export async function testLlamaServer(settings: TranscribeSettings): Promise<ExecutableTestResult> {
@@ -490,6 +611,18 @@ export async function testLlamaServer(settings: TranscribeSettings): Promise<Exe
         } else if (settings.llamaMtpMode === "builtin") {
             checks.push(`built-in MTP (n-max ${settings.llamaMtpMax})`);
         }
+        if (settings.llamaKvCacheQuant) {
+            checks.push("KV q8_0");
+        }
+        if (settings.captureInterestingImages) {
+            if (!settings.llamaMmprojPath.trim()) {
+                return { ok: false, message: "Visual frame capture is enabled, but mmproj GGUF path is empty." };
+            }
+            if (!(await fileExists(settings.llamaMmprojPath))) {
+                return { ok: false, message: `mmproj GGUF not found: ${settings.llamaMmprojPath}` };
+            }
+            checks.push(`mmproj=${path.basename(settings.llamaMmprojPath)}`);
+        }
         return { ok: true, message: checks.join(" • ") };
     }
 
@@ -501,18 +634,23 @@ export async function testLlamaServer(settings: TranscribeSettings): Promise<Exe
     return { ok: false, message: `llama-server health check failed (HTTP ${res.status}) at ${endpoint}.` };
 }
 
-export async function testLlamaCli(settings: TranscribeSettings): Promise<ExecutableTestResult> {
-    if (!settings.llamaCliPath) {
-        return { ok: false, message: "llama-cli executable path is empty." };
+function buildSttServerArgs(settings: TranscribeSettings, host: string, port: string): string[] {
+    const args = [
+        "-m",
+        settings.sttModelPath,
+        "--host",
+        host,
+        "--port",
+        port,
+        "-t",
+        String(settings.llamaThreads),
+    ];
+
+    if (settings.sttServerKind === "whisper-server" && settings.sttVadModelPath.trim()) {
+        args.push("--vad", "--vad-model", settings.sttVadModelPath.trim());
     }
-    const ver = await runQuickCommand(settings.llamaCliPath, ["--version"]);
-    if (ver.code !== 0) {
-        return { ok: false, message: `llama-cli failed: ${ver.stderr.trim() || `exit ${String(ver.code)}`}` };
-    }
-    if (!(await fileExists(settings.llamaModelPath))) {
-        return { ok: false, message: `Main GGUF model not found: ${settings.llamaModelPath || "(empty)"}` };
-    }
-    return { ok: true, message: `llama-cli & model (${path.basename(settings.llamaModelPath)}) ready.` };
+
+    return args;
 }
 
 function buildLlamaServerArgs(settings: TranscribeSettings, host: string, port: string): string[] {
@@ -535,7 +673,15 @@ function buildLlamaServerArgs(settings: TranscribeSettings, host: string, port: 
         args.push("-fa", "on");
     }
 
-    // Latest llama.cpp (2026) speculative MTP flags: --spec-type draft-mtp & --spec-draft-n-max.
+    if (settings.llamaKvCacheQuant) {
+        args.push("--cache-type-k", "q8_0", "--cache-type-v", "q8_0");
+    }
+
+    if (settings.captureInterestingImages && settings.llamaMmprojPath.trim()) {
+        args.push("--mmproj", settings.llamaMmprojPath.trim());
+    }
+
+    // Latest llama.cpp speculative MTP flags: --spec-type draft-mtp & --spec-draft-n-max.
     if (settings.llamaMtpMode === "separate" && settings.llamaMtpModelPath) {
         args.push(
             "-md",
@@ -557,6 +703,245 @@ function buildLlamaServerArgs(settings: TranscribeSettings, host: string, port: 
     }
 
     return args;
+}
+
+function buildInitialPrompt(
+    title: string,
+    channel: string,
+    tags: string[],
+    settings: TranscribeSettings,
+): string {
+    const parts: string[] = [];
+    if (settings.sttUseMetadataPrompt) {
+        if (title) {
+            parts.push(title);
+        }
+        if (channel) {
+            parts.push(channel);
+        }
+        const topTags = tags
+            .map((t) => t.trim())
+            .filter((t) => t.length > 1)
+            .slice(0, 6);
+        if (topTags.length > 0) {
+            parts.push(topTags.join(", "));
+        }
+    }
+    if (settings.sttCustomGlossary.trim()) {
+        parts.push(settings.sttCustomGlossary.trim());
+    }
+    const joined = parts.join(". ").replace(/\s+/g, " ").trim();
+    if (joined.length <= 180) {
+        return joined;
+    }
+    return joined.slice(0, 180).replace(/\s+\S*$/, "").trim();
+}
+
+function normalizeForDedupe(text: string): string {
+    return text
+        .toLowerCase()
+        .replace(/[^\p{L}\p{N}\s]+/gu, "")
+        .replace(/\s+/g, " ")
+        .trim();
+}
+
+function isDuplicateBoundarySegment(prev: TranscriptSegment, next: TranscriptSegment): boolean {
+    if (next.startSec > prev.endSec + 1.5) {
+        return false;
+    }
+    const a = normalizeForDedupe(prev.text);
+    const b = normalizeForDedupe(next.text);
+    if (!a || !b) {
+        return false;
+    }
+    if (a === b || a.includes(b) || b.includes(a)) {
+        return true;
+    }
+    const wordsA = a.split(" ");
+    const wordsB = b.split(" ");
+    const setA = new Set(wordsA);
+    let shared = 0;
+    for (const w of wordsB) {
+        if (setA.has(w)) {
+            shared += 1;
+        }
+    }
+    const overlapRatio = shared / Math.max(1, Math.min(wordsA.length, wordsB.length));
+    return overlapRatio >= 0.75 && Math.abs(next.startSec - prev.startSec) < 2.5;
+}
+
+function computeGrayMse(a: Buffer, b: Buffer): number {
+    const len = Math.min(a.length, b.length);
+    if (len === 0) {
+        return 9999;
+    }
+    let sumSq = 0;
+    for (let i = 0; i < len; i++) {
+        const diff = (a[i] ?? 0) - (b[i] ?? 0);
+        sumSq += diff * diff;
+    }
+    return sumSq / len;
+}
+
+async function splitAudioOnSilence(
+    audioPath: string,
+    tempDir: string,
+    ffmpegPath: string,
+    maxChunks: number,
+    spawnTracked: (
+        command: string,
+        args: string[],
+        options?: { onStdoutLine?: (line: string) => void; onStderrLine?: (line: string) => void },
+    ) => Promise<{ stdout: string; stderr: string }>,
+): Promise<AudioChunk[]> {
+    if (maxChunks <= 1) {
+        return [
+            {
+                filePath: audioPath,
+                startSec: 0,
+                endSec: 0,
+                nominalStartSec: 0,
+                nominalEndSec: Number.POSITIVE_INFINITY,
+            },
+        ];
+    }
+
+    let durationSec = 0;
+    const silenceMidpoints: number[] = [];
+    let pendingSilenceStart: number | null = null;
+
+    try {
+        await spawnTracked(
+            ffmpegPath,
+            ["-i", audioPath, "-af", "silencedetect=noise=-35dB:d=0.45", "-f", "null", "-"],
+            {
+                onStderrLine: (line) => {
+                    const durMatch = line.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
+                    if (durMatch) {
+                        const h = Number(durMatch[1] ?? 0);
+                        const m = Number(durMatch[2] ?? 0);
+                        const s = Number(durMatch[3] ?? 0);
+                        if (Number.isFinite(h) && Number.isFinite(m) && Number.isFinite(s)) {
+                            durationSec = h * 3600 + m * 60 + s;
+                        }
+                    }
+                    const startMatch = line.match(/silence_start:\s*([\d.]+)/);
+                    if (startMatch) {
+                        const val = Number(startMatch[1] ?? "");
+                        if (Number.isFinite(val)) {
+                            pendingSilenceStart = val;
+                        }
+                    }
+                    const endMatch = line.match(/silence_end:\s*([\d.]+)/);
+                    if (endMatch) {
+                        const endVal = Number(endMatch[1] ?? "");
+                        if (Number.isFinite(endVal)) {
+                            const startVal = pendingSilenceStart ?? endVal;
+                            silenceMidpoints.push((startVal + endVal) / 2);
+                            pendingSilenceStart = null;
+                        }
+                    }
+                },
+            },
+        );
+    } catch {
+        // If silencedetect fails, fall back cleanly to single full-file transcription.
+        return [
+            {
+                filePath: audioPath,
+                startSec: 0,
+                endSec: 0,
+                nominalStartSec: 0,
+                nominalEndSec: Number.POSITIVE_INFINITY,
+            },
+        ];
+    }
+
+    if (!Number.isFinite(durationSec) || durationSec <= 90) {
+        return [
+            {
+                filePath: audioPath,
+                startSec: 0,
+                endSec: durationSec,
+                nominalStartSec: 0,
+                nominalEndSec: Number.POSITIVE_INFINITY,
+            },
+        ];
+    }
+
+    const chunkCount = Math.max(2, Math.min(maxChunks, Math.floor(durationSec / 45)));
+    const cutPoints: number[] = [];
+    for (let i = 1; i < chunkCount; i++) {
+        const target = (durationSec * i) / chunkCount;
+        let best = target;
+        let bestDist = 20; // Snap to silence midpoint within ±20s of target.
+        for (const mid of silenceMidpoints) {
+            const dist = Math.abs(mid - target);
+            if (dist < bestDist) {
+                bestDist = dist;
+                best = mid;
+            }
+        }
+        const prevCut = cutPoints[cutPoints.length - 1] ?? 0;
+        if (best > prevCut + 15 && best < durationSec - 15) {
+            cutPoints.push(best);
+        }
+    }
+
+    if (cutPoints.length === 0) {
+        return [
+            {
+                filePath: audioPath,
+                startSec: 0,
+                endSec: durationSec,
+                nominalStartSec: 0,
+                nominalEndSec: Number.POSITIVE_INFINITY,
+            },
+        ];
+    }
+
+    const overlapHalfSec = 0.5; // 1.0s total overlap across each cut boundary.
+    const chunksDir = path.join(tempDir, "chunks");
+    await fs.mkdir(chunksDir, { recursive: true });
+
+    const boundaries = [0, ...cutPoints, durationSec];
+    const chunks: AudioChunk[] = [];
+
+    for (let i = 0; i < boundaries.length - 1; i++) {
+        const nominalStart = boundaries[i] ?? 0;
+        const nominalEnd = boundaries[i + 1] ?? durationSec;
+        const startSec = i === 0 ? 0 : Math.max(0, nominalStart - overlapHalfSec);
+        const endSec = i === boundaries.length - 2 ? durationSec : Math.min(durationSec, nominalEnd + overlapHalfSec);
+        const segDuration = Math.max(0.5, endSec - startSec);
+        const chunkPath = path.join(chunksDir, `chunk_${String(i).padStart(2, "0")}.wav`);
+
+        await spawnTracked(ffmpegPath, [
+            "-y",
+            "-ss",
+            startSec.toFixed(3),
+            "-t",
+            segDuration.toFixed(3),
+            "-i",
+            audioPath,
+            "-acodec",
+            "pcm_s16le",
+            "-ar",
+            "16000",
+            "-ac",
+            "1",
+            chunkPath,
+        ]);
+
+        chunks.push({
+            filePath: chunkPath,
+            startSec,
+            endSec,
+            nominalStartSec: nominalStart,
+            nominalEndSec: i === boundaries.length - 2 ? Number.POSITIVE_INFINITY : nominalEnd,
+        });
+    }
+
+    return chunks;
 }
 
 export class TranscribePipelineRunner {
@@ -581,27 +966,29 @@ export class TranscribePipelineRunner {
     }
 
     /**
-     * Strict VRAM-safe sequential lifecycle:
-     * 1. yt-dlp (with ffmpeg-location)
-     * 2. Load Whisper at max optimal parallelism
-     * 3. Unload Whisper + release VRAM + delete temp audio
-     * 4. Load llama-server at max GPU layers (MTP enabled)
+     * Strict VRAM-safe sequential GPU lifecycle with parallel CPU frame extraction:
+     * 1. yt-dlp metadata + normalized 16 kHz mono WAV audio ingestion
+     * 2. Parallel: (GPU) auto-managed STT server on silence-split chunks + (CPU) scene-change frame extraction
+     * 3. Unload STT server + release 100% VRAM + delete temp audio
+     * 4. Load llama-server (KV q8_0 + optional mmproj) -> highlight batches + Gemma 4 VLM frame triage
      * 5. Unload llama-server + release 100% VRAM
-     * 6. Return segments so caller writes cache before transitioning to ready
+     * 6. Invoke optional onBeforeCleanup so caller persists kept frames before tempDir removal
      */
     async runJob(
         url: string,
         settings: TranscribeSettings,
         onProgress: (evt: PipelineProgressEvent) => void,
+        onBeforeCleanup?: (result: PipelineResult) => Promise<void>,
     ): Promise<PipelineResult> {
         this.assertNotCancelled();
         const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "wop-transcribe-"));
 
         try {
-            // Stage 1: yt-dlp audio ingestion (0% -> 15%)
+            // Stage 1: yt-dlp metadata & audio ingestion (0% -> 15%)
             this.assertNotCancelled();
             onProgress({ status: "downloading", progress: 2, stageLabel: "yt-dlp: Fetching metadata" });
-            const title = await this.fetchTitle(url, settings);
+            const metadata = await this.fetchVideoMetadata(url, settings);
+            const title = metadata.title;
 
             this.assertNotCancelled();
             onProgress({ status: "downloading", progress: 5, stageLabel: "yt-dlp: Downloading audio", title });
@@ -611,48 +998,76 @@ export class TranscribePipelineRunner {
                 onProgress({ status: "downloading", progress: mapped, stageLabel: "yt-dlp: Downloading audio", title });
             });
 
-            // Stage 2: Load Whisper at max optimal VRAM parallelism (15% -> 75%)
+            // Stage 2: Parallel GPU STT server + CPU scene-change frame extraction (15% -> 75%)
             this.assertNotCancelled();
-            const parallel = await resolveWhisperParallelWorkers(settings);
+            const parallelWorkers = await resolveSttParallelWorkers(settings);
             this.assertNotCancelled();
+            const wantFrames = settings.captureInterestingImages && Boolean(settings.llamaMmprojPath.trim());
+
             onProgress({
                 status: "transcribing",
                 progress: 16,
-                stageLabel: `Whisper (${parallel.workers}x parallel): Transcribing`,
+                stageLabel: wantFrames
+                    ? `STT (${parallelWorkers}x) + CPU frame scan`
+                    : `STT server (${parallelWorkers}x parallel): Transcribing`,
                 title,
             });
-            const rawSegments = await this.runStt(audioPath, tempDir, settings, parallel, (sttPct) => {
-                const mapped = 16 + (sttPct / 100) * 59;
-                onProgress({
-                    status: "transcribing",
-                    progress: mapped,
-                    stageLabel: `Whisper (${parallel.workers}x): Transcribing`,
-                    title,
-                });
-            });
 
-            // Stage 3: Explicitly unload Whisper & reclaim VRAM before loading LLM (75% -> 78%)
+            const sttPromise = this.runParallelSttServer(
+                audioPath,
+                tempDir,
+                settings,
+                parallelWorkers,
+                metadata.initialPrompt,
+                (sttPct) => {
+                    const mapped = 16 + (sttPct / 100) * 59;
+                    onProgress({
+                        status: "transcribing",
+                        progress: mapped,
+                        stageLabel: `STT server (${parallelWorkers}x): Transcribing`,
+                        title,
+                    });
+                },
+            );
+
+            const frameExtractPromise: Promise<RawFrameCandidate[]> = wantFrames
+                ? this.extractCandidateFrames(url, tempDir, settings)
+                : Promise.resolve([]);
+
+            const [rawSegments, candidateFrames] = await Promise.all([sttPromise, frameExtractPromise]);
+
+            // Stage 3: Explicitly unload STT server & reclaim 100% VRAM before loading LLM (75% -> 78%)
             this.assertNotCancelled();
-            onProgress({ status: "transcribing", progress: 76, stageLabel: "Unloading Whisper & freeing VRAM", title });
+            onProgress({ status: "transcribing", progress: 76, stageLabel: "Unloading STT & freeing VRAM", title });
             await this.killAll();
             await fs.rm(audioPath, { force: true }).catch(() => undefined);
-            // Brief settle pause so Windows CUDA driver releases Whisper VRAM before LLM loads.
+            await fs.rm(path.join(tempDir, "chunks"), { recursive: true, force: true }).catch(() => undefined);
+            // Brief settle pause so Windows CUDA driver releases STT VRAM before llama-server loads.
             await new Promise((resolve) => setTimeout(resolve, 500));
 
-            // Stage 4 & 5: Load LLM max (llama-server + MTP) -> score -> unload LLM (78% -> 99%)
+            // Stage 4 & 5: Load llama-server (with optional --mmproj + KV q8_0) -> highlight + VLM triage -> unload (78% -> 99%)
             this.assertNotCancelled();
-            onProgress({ status: "highlighting", progress: 79, stageLabel: "Loading LLM (llama-server)", title });
-            const segments = await this.runHighlighting(rawSegments, tempDir, settings, (hlPct, label) => {
-                const mapped = 80 + (hlPct / 100) * 18;
-                onProgress({ status: "highlighting", progress: mapped, stageLabel: label, title });
-            });
+            onProgress({ status: "highlighting", progress: 79, stageLabel: "Loading llama-server", title });
+            const { segments, frames } = await this.runHighlightingAndVision(
+                rawSegments,
+                candidateFrames,
+                settings,
+                (hlPct, label) => {
+                    const mapped = 80 + (hlPct / 100) * 18;
+                    onProgress({ status: "highlighting", progress: mapped, stageLabel: label, title });
+                },
+            );
 
             this.assertNotCancelled();
             onProgress({ status: "highlighting", progress: 99, stageLabel: "Unloading LLM & freeing VRAM", title });
             await this.killAll();
 
             this.assertNotCancelled();
-            return { title, segments };
+            const result: PipelineResult = { title, segments, frames };
+            if (onBeforeCleanup) {
+                await onBeforeCleanup(result);
+            }
+            return result;
         } finally {
             await this.killAll();
             await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
@@ -733,8 +1148,9 @@ export class TranscribePipelineRunner {
         });
     }
 
-    private async fetchTitle(url: string, settings: TranscribeSettings): Promise<string> {
+    private async fetchVideoMetadata(url: string, settings: TranscribeSettings): Promise<VideoMetadata> {
         this.assertNotCancelled();
+        const fallbackTitle = url.replace(/^https?:\/\//i, "").slice(0, 64);
         try {
             // --dump-single-json emits ASCII-escaped Unicode (\uXXXX), preventing Windows ANSI/CP1252 mojibake.
             const { stdout } = await this.spawnTracked(settings.ytDlpPath, [
@@ -745,18 +1161,34 @@ export class TranscribePipelineRunner {
                 "utf-8",
                 url,
             ]);
-            const meta = JSON.parse(stdout) as { title?: unknown; fulltitle?: unknown };
-            const title = String(meta.title ?? meta.fulltitle ?? "").trim();
-            if (title) {
-                return title;
-            }
+            const meta = JSON.parse(stdout) as {
+                title?: unknown;
+                fulltitle?: unknown;
+                channel?: unknown;
+                uploader?: unknown;
+                tags?: unknown;
+                description?: unknown;
+            };
+            const title = String(meta.title ?? meta.fulltitle ?? "").trim() || fallbackTitle;
+            const channel = String(meta.channel ?? meta.uploader ?? "").trim();
+            const tags = Array.isArray(meta.tags)
+                ? meta.tags.filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+                : [];
+            const description = typeof meta.description === "string" ? meta.description.trim() : "";
+            const initialPrompt = buildInitialPrompt(title, channel, tags, settings);
+            return { title, channel, tags, description, initialPrompt };
         } catch (err) {
             if (isPipelineCancelledError(err) || this.cancelled) {
                 throw err instanceof PipelineCancelledError ? err : new PipelineCancelledError();
             }
-            // Fallback to URL-derived title.
+            return {
+                title: fallbackTitle,
+                channel: "",
+                tags: [],
+                description: "",
+                initialPrompt: buildInitialPrompt("", "", [], settings),
+            };
         }
-        return url.replace(/^https?:\/\//i, "").slice(0, 64);
     }
 
     private async downloadAudio(
@@ -766,24 +1198,24 @@ export class TranscribePipelineRunner {
         onPercent: (pct: number) => void,
     ): Promise<string> {
         this.assertNotCancelled();
-        const useWav = settings.sttEngine !== "faster-whisper";
-        const ext = useWav ? "wav" : "opus";
-        const outTemplate = path.join(tempDir, `audio.%(ext)s`);
+        const outTemplate = path.join(tempDir, "audio.%(ext)s");
 
-        const args = ["--no-playlist", "--newline", "-x", "--audio-format", ext];
+        const args = ["--no-playlist", "--newline", "-x", "--audio-format", "wav"];
         if (settings.ffmpegPath && settings.ffmpegPath !== "ffmpeg") {
             args.push("--ffmpeg-location", settings.ffmpegPath);
         }
-        if (useWav) {
-            args.push("--postprocessor-args", "ffmpeg:-ar 16000 -ac 1");
-        }
+        const ffmpegPostArgs = settings.sttAudioNormalize
+            ? "ffmpeg:-ar 16000 -ac 1 -af highpass=f=80,loudnorm=I=-16:TP=-1.5:LRA=11"
+            : "ffmpeg:-ar 16000 -ac 1";
+        args.push("--postprocessor-args", ffmpegPostArgs);
         args.push("-o", outTemplate, url);
 
         await this.spawnTracked(settings.ytDlpPath, args, {
             onStdoutLine: (line) => {
                 const match = line.match(/\[download\]\s+(\d+(?:\.\d+)?)%/);
-                if (match && match[1]) {
-                    const pct = Number(match[1]);
+                const pctRaw = match?.[1];
+                if (pctRaw) {
+                    const pct = Number(pctRaw);
                     if (Number.isFinite(pct)) {
                         onPercent(Math.max(0, Math.min(100, pct)));
                     }
@@ -791,7 +1223,7 @@ export class TranscribePipelineRunner {
             },
         });
 
-        const expectedPath = path.join(tempDir, `audio.${ext}`);
+        const expectedPath = path.join(tempDir, "audio.wav");
         if (await fileExists(expectedPath)) {
             return expectedPath;
         }
@@ -805,111 +1237,86 @@ export class TranscribePipelineRunner {
         throw new Error("yt-dlp did not produce an audio file.");
     }
 
-    private async runStt(
-        audioPath: string,
-        tempDir: string,
-        settings: TranscribeSettings,
-        parallel: { workers: number; batchSize: number },
-        onPercent: (pct: number) => void,
-    ): Promise<TranscriptSegment[]> {
-        this.assertNotCancelled();
-        if (settings.sttEngine === "whisper-cli") {
-            return this.runWhisperCli(audioPath, tempDir, settings, parallel.workers, onPercent);
+    private async isSttServerHealthy(baseUrl: string): Promise<boolean> {
+        const cleanBase = baseUrl.replace(/\/+$/, "");
+        try {
+            const res = await requestUrl({ url: `${cleanBase}/health`, method: "GET", throw: false });
+            if (res.status >= 200 && res.status < 400) {
+                return true;
+            }
+        } catch {
+            // Fall through to root check.
         }
-        if (settings.sttEngine === "whisper-server") {
-            return this.runWhisperServer(audioPath, settings, onPercent);
+        try {
+            const rootRes = await requestUrl({ url: `${cleanBase}/`, method: "GET", throw: false });
+            return rootRes.status >= 200 && rootRes.status < 500;
+        } catch {
+            return false;
         }
-        return this.runFasterWhisper(audioPath, settings, parallel.batchSize, onPercent);
     }
 
-    private async runWhisperCli(
-        audioPath: string,
-        tempDir: string,
+    private async startManagedSttServer(
         settings: TranscribeSettings,
-        workers: number,
-        onPercent: (pct: number) => void,
-    ): Promise<TranscriptSegment[]> {
-        if (!settings.whisperModelPath) {
-            throw new Error("Configure the whisper.cpp GGML/GGUF model path in WOP → Transcribe settings.");
+        endpoint: { host: string; port: string; baseUrl: string },
+    ): Promise<ChildProcess> {
+        this.assertNotCancelled();
+        if (!settings.sttModelPath.trim()) {
+            throw new Error("Configure the STT GGML/GGUF model path in WOP → Transcribe settings.");
         }
 
-        const outBase = path.join(tempDir, "transcript");
-        const threadsPerWorker = Math.max(1, Math.floor(settings.llamaThreads / Math.max(1, workers)));
-        const args = [
-            "-m",
-            settings.whisperModelPath,
-            "-f",
-            audioPath,
-            "-p",
-            String(workers),
-            "-t",
-            String(threadsPerWorker),
-            "-oj",
-            "-of",
-            outBase,
-            "--print-progress",
-        ];
-        if (settings.whisperLanguage && settings.whisperLanguage !== "auto") {
-            args.push("-l", settings.whisperLanguage);
-        }
+        const args = buildSttServerArgs(settings, endpoint.host, endpoint.port);
+        const serverProc = spawnCommand(settings.sttServerPath, args, {
+            stdio: ["ignore", "ignore", "pipe"],
+        });
+        this.activeProcesses.add(serverProc);
 
-        await this.spawnTracked(settings.whisperCliPath, args, {
-            onStderrLine: (line) => {
-                const match = line.match(/progress\s*=\s*(\d+)%/i);
-                if (match && match[1]) {
-                    const pct = Number(match[1]);
-                    if (Number.isFinite(pct)) {
-                        onPercent(Math.max(0, Math.min(100, pct)));
-                    }
-                }
-            },
+        let stderrTail = "";
+        serverProc.stderr?.on("data", (chunk: Buffer) => {
+            stderrTail = (stderrTail + chunk.toString("utf8")).slice(-600);
         });
 
-        const jsonRaw = await fs.readFile(`${outBase}.json`, "utf8");
-        const parsed = JSON.parse(jsonRaw) as {
-            transcription?: Array<{
-                timestamps?: { from?: string; to?: string };
-                offsets?: { from?: number; to?: number };
-                text?: string;
-            }>;
-        };
+        let exitedEarly = false;
+        let spawnErrorMsg = "";
+        serverProc.on("error", (err) => {
+            exitedEarly = true;
+            spawnErrorMsg = formatSpawnError(settings.sttServerPath, err);
+            this.activeProcesses.delete(serverProc);
+        });
+        serverProc.on("exit", () => {
+            exitedEarly = true;
+            this.activeProcesses.delete(serverProc);
+        });
 
-        const segments: TranscriptSegment[] = [];
-        for (const item of parsed.transcription ?? []) {
-            const text = (item.text ?? "").trim();
-            if (!text) {
-                continue;
+        const deadline = Date.now() + 60000;
+        while (Date.now() < deadline) {
+            if (this.cancelled) {
+                this.activeProcesses.delete(serverProc);
+                await killProcessTree(serverProc, true);
+                throw new PipelineCancelledError();
             }
-            const startSec =
-                typeof item.offsets?.from === "number"
-                    ? item.offsets.from / 1000
-                    : parseWhisperTimeToSec(item.timestamps?.from ?? "0");
-            const endSec =
-                typeof item.offsets?.to === "number"
-                    ? item.offsets.to / 1000
-                    : parseWhisperTimeToSec(item.timestamps?.to ?? String(startSec));
-
-            segments.push({
-                id: segments.length + 1,
-                startSec,
-                endSec,
-                timestamp: formatTimestamp(startSec),
-                text,
-                highlight: false,
-            });
+            if (exitedEarly) {
+                throw new Error(spawnErrorMsg || `STT server exited during startup: ${stderrTail}`);
+            }
+            if (await this.isSttServerHealthy(endpoint.baseUrl)) {
+                return serverProc;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 400));
         }
 
-        onPercent(100);
-        return segments;
+        this.activeProcesses.delete(serverProc);
+        await killProcessTree(serverProc, true);
+        throw new Error(`Timed out waiting for STT server to become healthy: ${stderrTail}`);
     }
 
-    private async runWhisperServer(
-        audioPath: string,
+    private async transcribeSingleChunk(
+        chunk: AudioChunk,
+        endpointUrl: string,
         settings: TranscribeSettings,
-        onPercent: (pct: number) => void,
+        initialPrompt: string,
     ): Promise<TranscriptSegment[]> {
-        const audioBytes = await fs.readFile(audioPath);
-        const boundary = `----WopWhisperBoundary${Date.now().toString(16)}`;
+        this.assertNotCancelled();
+        const audioBytes = await fs.readFile(chunk.filePath);
+        const boundary = `----WopSttBoundary${Date.now().toString(16)}${Math.random().toString(16).slice(2, 8)}`;
         const parts: Buffer[] = [];
 
         const pushField = (name: string, value: string): void => {
@@ -922,13 +1329,17 @@ export class TranscribePipelineRunner {
         };
 
         pushField("response_format", "verbose_json");
-        if (settings.whisperLanguage && settings.whisperLanguage !== "auto") {
-            pushField("language", settings.whisperLanguage);
+        pushField("temperature", "0.0");
+        if (settings.sttLanguage && settings.sttLanguage !== "auto") {
+            pushField("language", settings.sttLanguage);
+        }
+        if (initialPrompt) {
+            pushField("prompt", initialPrompt);
         }
 
         parts.push(
             Buffer.from(
-                `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${path.basename(audioPath)}"\r\nContent-Type: audio/wav\r\n\r\n`,
+                `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${path.basename(chunk.filePath)}"\r\nContent-Type: audio/wav\r\n\r\n`,
                 "utf8",
             ),
         );
@@ -938,9 +1349,8 @@ export class TranscribePipelineRunner {
         const bodyBuf = Buffer.concat(parts);
         const arrayBuffer = bodyBuf.buffer.slice(bodyBuf.byteOffset, bodyBuf.byteOffset + bodyBuf.byteLength);
 
-        onPercent(30);
         const response = await requestUrl({
-            url: settings.whisperServerUrl,
+            url: endpointUrl,
             method: "POST",
             headers: {
                 "Content-Type": `multipart/form-data; boundary=${boundary}`,
@@ -959,10 +1369,10 @@ export class TranscribePipelineRunner {
             if (!text) {
                 continue;
             }
-            const startSec = Number(seg.start) || 0;
-            const endSec = Number(seg.end) || startSec;
+            const startSec = chunk.startSec + (Number(seg.start) || 0);
+            const endSec = chunk.startSec + (Number(seg.end) || Number(seg.start) || 0);
             segments.push({
-                id: segments.length + 1,
+                id: 0,
                 startSec,
                 endSec,
                 timestamp: formatTimestamp(startSec),
@@ -973,99 +1383,253 @@ export class TranscribePipelineRunner {
 
         if (segments.length === 0 && parsed.text?.trim()) {
             segments.push({
-                id: 1,
-                startSec: 0,
-                endSec: 0,
-                timestamp: "00:00",
+                id: 0,
+                startSec: chunk.startSec,
+                endSec: chunk.endSec || chunk.startSec,
+                timestamp: formatTimestamp(chunk.startSec),
                 text: parsed.text.trim(),
                 highlight: false,
             });
         }
 
-        onPercent(100);
         return segments;
     }
 
-    private async runFasterWhisper(
+    private async runParallelSttServer(
         audioPath: string,
+        tempDir: string,
         settings: TranscribeSettings,
-        batchSize: number,
+        parallelWorkers: number,
+        initialPrompt: string,
         onPercent: (pct: number) => void,
     ): Promise<TranscriptSegment[]> {
-        // Uses BatchedInferencePipeline (when available) for parallel GPU throughput + explicit VRAM cleanup.
-        const pyScript = [
-            "import gc, json, sys",
-            "from faster_whisper import WhisperModel",
-            "try:",
-            "    from faster_whisper import BatchedInferencePipeline",
-            "except Exception:",
-            "    BatchedInferencePipeline = None",
-            "audio_path, model_name, compute_type, lang, batch_sz = sys.argv[1:6]",
-            "batch_sz = int(batch_sz)",
-            "model = WhisperModel(model_name, device='auto', compute_type=compute_type)",
-            "pipe = BatchedInferencePipeline(model=model) if (BatchedInferencePipeline and batch_sz > 1) else None",
-            "try:",
-            "    kw = {} if lang == 'auto' else {'language': lang}",
-            "    if pipe is not None:",
-            "        segments, info = pipe.transcribe(audio_path, batch_size=batch_sz, **kw)",
-            "    else:",
-            "        segments, info = model.transcribe(audio_path, beam_size=5, **kw)",
-            "    dur = float(getattr(info, 'duration', 0.0) or 0.0)",
-            "    for seg in segments:",
-            "        pct = min(100.0, (seg.end / dur) * 100.0) if dur > 0 else 50.0",
-            "        print(json.dumps({'type':'seg','start':seg.start,'end':seg.end,'text':seg.text.strip(),'pct':pct}), flush=True)",
-            "finally:",
-            "    del pipe",
-            "    del model",
-            "    gc.collect()",
-        ].join("\n");
-
-        const segments: TranscriptSegment[] = [];
-        await this.spawnTracked(
-            settings.fasterWhisperPythonPath,
-            [
-                "-c",
-                pyScript,
-                audioPath,
-                settings.fasterWhisperModel,
-                settings.fasterWhisperComputeType,
-                settings.whisperLanguage,
-                String(batchSize),
-            ],
-            {
-                onStdoutLine: (line) => {
-                    try {
-                        const evt = JSON.parse(line) as {
-                            type?: string;
-                            start?: number;
-                            end?: number;
-                            text?: string;
-                            pct?: number;
-                        };
-                        if (evt.type === "seg" && evt.text) {
-                            const startSec = Number(evt.start) || 0;
-                            const endSec = Number(evt.end) || startSec;
-                            segments.push({
-                                id: segments.length + 1,
-                                startSec,
-                                endSec,
-                                timestamp: formatTimestamp(startSec),
-                                text: evt.text,
-                                highlight: false,
-                            });
-                            if (typeof evt.pct === "number") {
-                                onPercent(evt.pct);
-                            }
-                        }
-                    } catch {
-                        // Ignore non-JSON log lines.
-                    }
-                },
-            },
+        this.assertNotCancelled();
+        const endpoint = resolveServerEndpoint(
+            settings.sttServerUrl,
+            "http://127.0.0.1:8178/inference",
+            "8178",
         );
 
-        onPercent(100);
-        return segments;
+        onPercent(5);
+        const chunks = await splitAudioOnSilence(
+            audioPath,
+            tempDir,
+            settings.ffmpegPath,
+            parallelWorkers,
+            (cmd, args, opts) => this.spawnTracked(cmd, args, opts),
+        );
+        this.assertNotCancelled();
+        onPercent(15);
+
+        let managedSttServer: ChildProcess | null = null;
+        try {
+            if (settings.sttServerAutoManage && !(await this.isSttServerHealthy(endpoint.baseUrl))) {
+                this.assertNotCancelled();
+                managedSttServer = await this.startManagedSttServer(settings, endpoint);
+            }
+            this.assertNotCancelled();
+            onPercent(25);
+
+            const chunkResults: TranscriptSegment[][] = chunks.map(() => []);
+            let nextIndex = 0;
+            let completed = 0;
+            const concurrency = Math.max(1, Math.min(parallelWorkers, chunks.length));
+
+            const workerLoop = async (): Promise<void> => {
+                while (nextIndex < chunks.length) {
+                    this.assertNotCancelled();
+                    const idx = nextIndex;
+                    nextIndex += 1;
+                    const chunk = chunks[idx];
+                    if (!chunk) {
+                        continue;
+                    }
+                    const segs = await this.transcribeSingleChunk(
+                        chunk,
+                        endpoint.fullUrl,
+                        settings,
+                        initialPrompt,
+                    );
+                    chunkResults[idx] = segs;
+                    completed += 1;
+                    onPercent(25 + (completed / chunks.length) * 75);
+                }
+            };
+
+            const workers: Promise<void>[] = [];
+            for (let w = 0; w < concurrency; w++) {
+                workers.push(workerLoop());
+            }
+            await Promise.all(workers);
+
+            // Merge chunks in order, keeping segments owned by each chunk's nominal window and deduplicating overlaps.
+            const merged: TranscriptSegment[] = [];
+            for (let i = 0; i < chunks.length; i++) {
+                const chunk = chunks[i];
+                const segs = chunkResults[i] ?? [];
+                if (!chunk) {
+                    continue;
+                }
+                for (const seg of segs) {
+                    const midSec = (seg.startSec + seg.endSec) / 2;
+                    if (chunks.length > 1) {
+                        if (i > 0 && midSec < chunk.nominalStartSec - 0.15) {
+                            continue;
+                        }
+                        if (i < chunks.length - 1 && midSec > chunk.nominalEndSec + 0.15) {
+                            continue;
+                        }
+                    }
+                    const prev = merged[merged.length - 1];
+                    if (prev && isDuplicateBoundarySegment(prev, seg)) {
+                        continue;
+                    }
+                    merged.push({
+                        ...seg,
+                        id: merged.length + 1,
+                        timestamp: formatTimestamp(seg.startSec),
+                    });
+                }
+            }
+
+            onPercent(100);
+            return merged;
+        } finally {
+            if (managedSttServer) {
+                this.activeProcesses.delete(managedSttServer);
+                await killProcessTree(managedSttServer, true);
+            }
+        }
+    }
+
+    private async extractCandidateFrames(
+        url: string,
+        tempDir: string,
+        settings: TranscribeSettings,
+    ): Promise<RawFrameCandidate[]> {
+        try {
+            this.assertNotCancelled();
+            const streamRes = await this.spawnTracked(settings.ytDlpPath, [
+                "-f",
+                "bestvideo[height<=720][ext=mp4]/best[height<=720]",
+                "--get-url",
+                "--no-playlist",
+                url,
+            ]);
+            const videoUrl = streamRes.stdout
+                .split(/\r?\n/)
+                .map((l) => l.trim())
+                .find((l) => /^https?:\/\//i.test(l));
+            if (!videoUrl) {
+                return [];
+            }
+
+            const framesDir = path.join(tempDir, "frames");
+            await fs.mkdir(framesDir, { recursive: true });
+            const outPattern = path.join(framesDir, "cand_%04d.jpg");
+
+            const timestamps: number[] = [];
+            await this.spawnTracked(
+                settings.ffmpegPath,
+                [
+                    "-i",
+                    videoUrl,
+                    "-vf",
+                    "fps=1,select='gt(scene,0.32)',scale='min(1024,iw)':-2,showinfo",
+                    "-vsync",
+                    "vfr",
+                    "-q:v",
+                    "3",
+                    outPattern,
+                ],
+                {
+                    onStderrLine: (line) => {
+                        const match = line.match(/pts_time:([\d.]+)/);
+                        const rawPts = match?.[1];
+                        if (rawPts) {
+                            const val = Number(rawPts);
+                            if (Number.isFinite(val)) {
+                                timestamps.push(val);
+                            }
+                        }
+                    },
+                },
+            );
+
+            this.assertNotCancelled();
+            const entries = (await fs.readdir(framesDir))
+                .filter((name) => /^cand_\d+\.jpg$/i.test(name))
+                .sort();
+
+            const rawCandidates: RawFrameCandidate[] = [];
+            for (let i = 0; i < entries.length; i++) {
+                const name = entries[i];
+                if (!name) {
+                    continue;
+                }
+                const ts = timestamps[i] ?? i * 10;
+                rawCandidates.push({
+                    filePath: path.join(framesDir, name),
+                    timestampSec: ts,
+                });
+            }
+
+            // Deduplicate on CPU: minimum 6-second spacing + 16x9 rawgray luminance MSE check, capped at 15 candidates.
+            const kept: RawFrameCandidate[] = [];
+            const keptThumbs: Buffer[] = [];
+
+            for (const cand of rawCandidates) {
+                this.assertNotCancelled();
+                const last = kept[kept.length - 1];
+                if (last && cand.timestampSec - last.timestampSec < 6) {
+                    continue;
+                }
+                let thumb: Buffer | null = null;
+                try {
+                    const grayRes = await runQuickCommandBinary(
+                        settings.ffmpegPath,
+                        ["-i", cand.filePath, "-vf", "scale=16:9,format=gray", "-f", "rawvideo", "-"],
+                        6000,
+                    );
+                    if (grayRes.code === 0 && grayRes.stdout.length >= 144) {
+                        thumb = grayRes.stdout.subarray(0, 144);
+                    }
+                } catch {
+                    // If thumbnail extraction fails, keep candidate based on spacing alone.
+                }
+
+                if (thumb) {
+                    const validThumb = thumb;
+                    const isNearDup = keptThumbs.some((prevThumb) => computeGrayMse(prevThumb, validThumb) < 120);
+                    if (isNearDup) {
+                        continue;
+                    }
+                    keptThumbs.push(validThumb);
+                }
+                kept.push(cand);
+            }
+
+            if (kept.length <= 15) {
+                return kept;
+            }
+
+            // Uniformly sample down to 15 candidates across the video timeline.
+            const sampled: RawFrameCandidate[] = [];
+            for (let i = 0; i < 15; i++) {
+                const idx = Math.min(kept.length - 1, Math.floor((i * kept.length) / 15));
+                const item = kept[idx];
+                if (item) {
+                    sampled.push(item);
+                }
+            }
+            return sampled;
+        } catch (err) {
+            if (isPipelineCancelledError(err) || this.cancelled) {
+                throw err instanceof PipelineCancelledError ? err : new PipelineCancelledError();
+            }
+            // Gracefully skip frame capture on stream/ffmpeg errors without failing the transcript.
+            return [];
+        }
     }
 
     private async isLlamaServerHealthy(baseUrl: string): Promise<boolean> {
@@ -1137,36 +1701,35 @@ export class TranscribePipelineRunner {
         throw new Error(`Timed out waiting for llama-server to become healthy: ${stderrTail}`);
     }
 
-    private async runHighlighting(
+    private async runHighlightingAndVision(
         segments: TranscriptSegment[],
-        tempDir: string,
+        candidateFrames: RawFrameCandidate[],
         settings: TranscribeSettings,
         onPercent: (pct: number, label: string) => void,
-    ): Promise<TranscriptSegment[]> {
+    ): Promise<{ segments: TranscriptSegment[]; frames: CapturedFrameResult[] }> {
         this.assertNotCancelled();
-        if (segments.length === 0) {
+        if (segments.length === 0 && candidateFrames.length === 0) {
             onPercent(100, "Done");
-            return segments;
+            return { segments, frames: [] };
         }
 
         let managedServer: ChildProcess | null = null;
-        const managedEndpoint =
-            settings.llmMode === "llama-server" && settings.llamaServerAutoManage
-                ? resolveLlamaServerEndpoint(settings.llamaServerUrl)
-                : null;
+        const managedEndpoint = settings.llamaServerAutoManage
+            ? resolveServerEndpoint(settings.llamaServerUrl, "http://127.0.0.1:8080", "8080")
+            : null;
         const effectiveBaseUrl = managedEndpoint
             ? managedEndpoint.baseUrl
             : settings.llamaServerUrl.replace(/\/+$/, "");
 
         try {
-            if (
-                managedEndpoint &&
-                !(await this.isLlamaServerHealthy(managedEndpoint.baseUrl))
-            ) {
+            if (managedEndpoint && !(await this.isLlamaServerHealthy(managedEndpoint.baseUrl))) {
                 this.assertNotCancelled();
                 onPercent(5, "Loading llama-server (max GPU)");
                 managedServer = await this.startManagedLlamaServer(settings, managedEndpoint);
             }
+
+            const wantVlm = settings.captureInterestingImages && candidateFrames.length > 0;
+            const highlightWeight = wantVlm ? 65 : 90;
 
             const batchSize = Math.max(20, settings.highlightBatchSize);
             const totalBatches = Math.ceil(segments.length / batchSize);
@@ -1182,11 +1745,7 @@ export class TranscribePipelineRunner {
 
                 let rawOutput = "";
                 try {
-                    if (settings.llmMode === "llama-server") {
-                        rawOutput = await this.callLlamaServer(fullPrompt, effectiveBaseUrl);
-                    } else {
-                        rawOutput = await this.callLlamaCli(fullPrompt, tempDir, b, settings);
-                    }
+                    rawOutput = await this.callLlamaServer(fullPrompt, effectiveBaseUrl);
                 } catch (err) {
                     if (this.cancelled || isFatalHighlightError(err)) {
                         throw err;
@@ -1199,7 +1758,10 @@ export class TranscribePipelineRunner {
                 this.assertNotCancelled();
                 const batchIds = parseHighlightedIds(rawOutput);
                 batchIds.forEach((id) => highlightedIds.add(id));
-                onPercent(10 + ((b + 1) / totalBatches) * 90, `LLM highlighting (${b + 1}/${totalBatches})`);
+                onPercent(
+                    10 + ((b + 1) / Math.max(1, totalBatches)) * highlightWeight,
+                    `LLM highlighting (${b + 1}/${totalBatches})`,
+                );
             }
 
             if (failedBatches > 0) {
@@ -1209,10 +1771,59 @@ export class TranscribePipelineRunner {
                 );
             }
 
-            return segments.map((seg) => ({
+            const scoredSegments = segments.map((seg) => ({
                 ...seg,
                 highlight: highlightedIds.has(seg.id),
             }));
+
+            const keptFrames: CapturedFrameResult[] = [];
+            if (wantVlm) {
+                const maxFrames = Math.max(1, Math.min(20, settings.maxInterestingImages));
+                for (let i = 0; i < candidateFrames.length; i++) {
+                    this.assertNotCancelled();
+                    if (keptFrames.length >= maxFrames) {
+                        break;
+                    }
+                    const cand = candidateFrames[i];
+                    if (!cand) {
+                        continue;
+                    }
+                    onPercent(
+                        75 + ((i + 1) / candidateFrames.length) * 24,
+                        `Gemma 4 VLM frame triage (${i + 1}/${candidateFrames.length})`,
+                    );
+                    const contextText = scoredSegments
+                        .filter((s) => Math.abs(s.startSec - cand.timestampSec) <= 20)
+                        .map((s) => `[${s.timestamp}] ${s.text}`)
+                        .join(" ")
+                        .slice(0, 420);
+
+                    try {
+                        const decision = await this.triageFrameWithVlm(
+                            cand.filePath,
+                            cand.timestampSec,
+                            contextText,
+                            effectiveBaseUrl,
+                        );
+                        if (decision && decision.interesting && decision.caption) {
+                            keptFrames.push({
+                                tempFilePath: cand.filePath,
+                                timestampSec: cand.timestampSec,
+                                kind: decision.kind,
+                                caption: decision.caption,
+                            });
+                        }
+                    } catch (err) {
+                        if (this.cancelled || isFatalHighlightError(err)) {
+                            throw err;
+                        }
+                        // Skip individual frame triage errors cleanly.
+                    }
+                }
+            }
+
+            onPercent(100, "Done");
+            return { segments: scoredSegments, frames: keptFrames };
         } finally {
             if (managedServer) {
                 this.activeProcesses.delete(managedServer);
@@ -1250,47 +1861,63 @@ export class TranscribePipelineRunner {
         return data.choices?.[0]?.message?.content ?? "[]";
     }
 
-    private async callLlamaCli(
-        prompt: string,
-        tempDir: string,
-        batchIndex: number,
-        settings: TranscribeSettings,
-    ): Promise<string> {
-        if (!settings.llamaModelPath) {
-            throw new Error("Configure the llama.cpp GGUF model path in WOP → Transcribe settings.");
-        }
+    private async triageFrameWithVlm(
+        framePath: string,
+        timestampSec: number,
+        nearbyTranscript: string,
+        baseUrl: string,
+    ): Promise<VlmTriageDecision | null> {
+        const bytes = await fs.readFile(framePath);
+        const base64 = bytes.toString("base64");
+        const endpoint = `${baseUrl.replace(/\/+$/, "")}/v1/chat/completions`;
 
-        const promptFile = path.join(tempDir, `highlight-prompt-${batchIndex}.txt`);
-        await fs.writeFile(promptFile, prompt, "utf8");
+        const userText = [
+            `Timestamp: ${formatTimestamp(timestampSec)}.`,
+            nearbyTranscript ? `Nearby transcript: ${nearbyTranscript}` : "",
+            'Decide if this video frame is visually informative for study notes (e.g. a plot, diagram, equation, code snippet, technical slide, or visual concept). Reject talking heads, webcams, intros/outros, blank screens, and sponsor segments.',
+            'Return ONLY strict JSON: {"interesting": boolean, "kind": "plot"|"diagram"|"equation"|"code"|"slide"|"concept"|"none", "caption": "<1 concise learning takeaway>"}',
+        ]
+            .filter(Boolean)
+            .join("\n");
 
-        try {
-            const args = [
-                "-m",
-                settings.llamaModelPath,
-                "-ngl",
-                String(settings.llamaNgl),
-                "-c",
-                String(settings.llamaContextSize),
-                "-t",
-                String(settings.llamaThreads),
-                "--temp",
-                "0.1",
-                "--no-display-prompt",
-                "--single-turn",
-                "-no-cnv",
-                "-n",
-                "512",
-                "-f",
-                promptFile,
-            ];
-            if (settings.llamaFlashAttn) {
-                args.push("-fa", "on");
-            }
+        const response = await requestUrl({
+            url: endpoint,
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+                temperature: 0.1,
+                max_tokens: 180,
+                messages: [
+                    {
+                        role: "system",
+                        content:
+                            "You triage video frames for study notes and return strictly a single JSON object with keys interesting, kind, and caption.",
+                    },
+                    {
+                        role: "user",
+                        content: [
+                            {
+                                type: "image_url",
+                                image_url: {
+                                    url: `data:image/jpeg;base64,${base64}`,
+                                },
+                            },
+                            {
+                                type: "text",
+                                text: userText,
+                            },
+                        ],
+                    },
+                ],
+            }),
+        });
 
-            const { stdout } = await this.spawnTracked(settings.llamaCliPath, args);
-            return stdout;
-        } finally {
-            await fs.rm(promptFile, { force: true }).catch(() => undefined);
-        }
+        const data = response.json as {
+            choices?: Array<{ message?: { content?: string } }>;
+        };
+        const content = data.choices?.[0]?.message?.content ?? "";
+        return parseVlmTriageJson(content);
     }
 }

@@ -57,6 +57,11 @@ import {
     HomepageSettings,
     HomepageSettingsRenderer,
 } from "./modules/homepage/settings";
+import {
+    DEFAULT_PER_NOTE_ENCRYPT_SETTINGS,
+    PerNoteEncryptSettings,
+    PerNoteEncryptSettingsRenderer,
+} from "./modules/perNoteEncrypt/settings";
 
 const MODULE_SLASH = "slash";
 const MODULE_VARIABLE_PARSER = "variable-parser";
@@ -69,6 +74,7 @@ const MODULE_ASSISTANT_DOT = "assistant-dot";
 const MODULE_INSTA_NOTE = "insta-note";
 const MODULE_TRANSCRIBE = "transcribe";
 const MODULE_HOMEPAGE = "homepage";
+const MODULE_PER_NOTE_ENCRYPT = "per-note-encrypt";
 
 type ModuleId =
     | typeof MODULE_SLASH
@@ -81,7 +87,8 @@ type ModuleId =
     | typeof MODULE_ASSISTANT_DOT
     | typeof MODULE_INSTA_NOTE
     | typeof MODULE_TRANSCRIBE
-    | typeof MODULE_HOMEPAGE;
+    | typeof MODULE_HOMEPAGE
+    | typeof MODULE_PER_NOTE_ENCRYPT;
 
 interface ModuleTabSpec {
     id: ModuleId;
@@ -101,6 +108,7 @@ const MODULE_TABS: ModuleTabSpec[] = [
     { id: MODULE_INSTA_NOTE, label: "Insta note", isEnabled: (s) => s.instaNote.enabled },
     { id: MODULE_TRANSCRIBE, label: "Transcribe", isEnabled: (s) => s.transcribe.enabled },
     { id: MODULE_HOMEPAGE, label: "Homepage", isEnabled: (s) => s.homepage.enabled },
+    { id: MODULE_PER_NOTE_ENCRYPT, label: "Encrypt", isEnabled: (s) => s.perNoteEncrypt.enabled },
 ];
 
 export interface MyPluginSettings {
@@ -115,6 +123,7 @@ export interface MyPluginSettings {
     instaNote: InstaNoteSettings;
     transcribe: TranscribeSettings;
     homepage: HomepageSettings;
+    perNoteEncrypt: PerNoteEncryptSettings;
 }
 
 export const DEFAULT_SETTINGS: MyPluginSettings = {
@@ -129,6 +138,7 @@ export const DEFAULT_SETTINGS: MyPluginSettings = {
     instaNote: DEFAULT_INSTA_NOTE_SETTINGS,
     transcribe: DEFAULT_TRANSCRIBE_SETTINGS,
     homepage: DEFAULT_HOMEPAGE_SETTINGS,
+    perNoteEncrypt: DEFAULT_PER_NOTE_ENCRYPT_SETTINGS,
 };
 
 const MODULE_SETTINGS_KEYS: ReadonlyArray<keyof MyPluginSettings> = [
@@ -143,6 +153,7 @@ const MODULE_SETTINGS_KEYS: ReadonlyArray<keyof MyPluginSettings> = [
     "instaNote",
     "transcribe",
     "homepage",
+    "perNoteEncrypt",
 ];
 
 interface UnifiedBackupPayload {
@@ -181,6 +192,7 @@ export class WopSettingTab extends PluginSettingTab {
     private readonly instaNoteRenderer: InstaNoteSettingsRenderer;
     private readonly transcribeRenderer: TranscribeSettingsRenderer;
     private readonly homepageRenderer: HomepageSettingsRenderer;
+    private readonly perNoteEncryptRenderer: PerNoteEncryptSettingsRenderer;
 
     constructor(app: App, plugin: MyPlugin) {
         super(app, plugin);
@@ -196,6 +208,7 @@ export class WopSettingTab extends PluginSettingTab {
         this.instaNoteRenderer = new InstaNoteSettingsRenderer(plugin);
         this.transcribeRenderer = new TranscribeSettingsRenderer(plugin);
         this.homepageRenderer = new HomepageSettingsRenderer(plugin);
+        this.perNoteEncryptRenderer = new PerNoteEncryptSettingsRenderer(plugin);
     }
 
     display(): void {
@@ -319,6 +332,8 @@ export class WopSettingTab extends PluginSettingTab {
             this.transcribeRenderer.render(modulePanelEl, rerenderPanel);
         } else if (this.activeModuleId === MODULE_HOMEPAGE) {
             this.homepageRenderer.render(modulePanelEl, rerenderPanel);
+        } else if (this.activeModuleId === MODULE_PER_NOTE_ENCRYPT) {
+            this.perNoteEncryptRenderer.render(modulePanelEl, refreshDots);
         }
     }
 

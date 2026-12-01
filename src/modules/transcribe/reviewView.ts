@@ -1,5 +1,10 @@
-import { ItemView, MarkdownView, Notice, TFile, WorkspaceLeaf, setIcon } from "obsidian";
-import { CachedTranscriptPayload, TranscriptSegment, VIEW_TYPE_TRANSCRIPT_REVIEW } from "./types";
+import { ItemView, MarkdownView, Notice, TFile, WorkspaceLeaf, normalizePath, setIcon } from "obsidian";
+import {
+    CachedTranscriptPayload,
+    TranscriptFrame,
+    TranscriptSegment,
+    VIEW_TYPE_TRANSCRIPT_REVIEW,
+} from "./types";
 
 export interface TranscriptReviewViewState {
     jobId: string;
@@ -13,11 +18,13 @@ export interface TranscriptReviewCallbacks {
     onUserClose?: (notePath: string) => void;
 }
 
+type FilterMode = "all" | "highlights" | "frames";
+
 export class TranscriptReviewView extends ItemView {
     private readonly callbacks: TranscriptReviewCallbacks;
     private viewState: TranscriptReviewViewState | null = null;
     private payload: CachedTranscriptPayload | null = null;
-    private onlyHighlights = false;
+    private filterMode: FilterMode = "all";
     private floatingQuoteBtn: HTMLButtonElement | null = null;
     private renderSeq = 0;
     private isPurging = false;
@@ -169,26 +176,56 @@ export class TranscriptReviewView extends ItemView {
         const headerEl = container.createDiv({ cls: "wop-tr-header" });
         const titleWrap = headerEl.createDiv({ cls: "wop-tr-title-wrap" });
         titleWrap.createEl("div", { cls: "wop-tr-title", text: this.payload.title });
+
         const highlightCount = this.payload.segments.filter((s) => s.highlight).length;
+        const frameCount = this.payload.segments.reduce((acc, s) => acc + (s.images?.length ?? 0), 0);
+        const subtitleParts = [`${highlightCount} highlights`];
+        if (frameCount > 0) {
+            subtitleParts.push(`${frameCount} frames`);
+        }
+        subtitleParts.push(`${this.payload.segments.length} segments`);
         titleWrap.createEl("div", {
             cls: "wop-tr-subtitle",
-            text: `${highlightCount} highlights • ${this.payload.segments.length} segments`,
+            text: subtitleParts.join(" • "),
         });
 
+        if (frameCount === 0 && this.filterMode === "frames") {
+            this.filterMode = "all";
+        }
+
         const actionsEl = headerEl.createDiv({ cls: "wop-tr-header-actions" });
-        const filterBtn = actionsEl.createEl("button", {
-            cls: this.onlyHighlights ? "wop-tr-filter-btn is-active" : "wop-tr-filter-btn",
-            text: this.onlyHighlights ? "Highlights only" : "All lines",
+
+        const highlightBtn = actionsEl.createEl("button", {
+            cls: this.filterMode === "highlights" ? "wop-tr-filter-btn is-active" : "wop-tr-filter-btn",
+            text: this.filterMode === "highlights" ? "Highlights only" : "All lines",
         });
-        filterBtn.addEventListener("click", () => {
-            this.onlyHighlights = !this.onlyHighlights;
+        highlightBtn.addEventListener("click", () => {
+            this.filterMode = this.filterMode === "highlights" ? "all" : "highlights";
             this.renderFromPayload();
         });
 
+        if (frameCount > 0) {
+            const framesBtn = actionsEl.createEl("button", {
+                cls: this.filterMode === "frames" ? "wop-tr-filter-btn is-active" : "wop-tr-filter-btn",
+                text: "Frames only",
+            });
+            framesBtn.addEventListener("click", () => {
+                this.filterMode = this.filterMode === "frames" ? "all" : "frames";
+                this.renderFromPayload();
+            });
+        }
+
         const listEl = container.createDiv({ cls: "wop-tr-segments" });
-        const visibleSegments = this.onlyHighlights
-            ? this.payload.segments.filter((s) => s.highlight)
-            : this.payload.segments;
+        const visibleSegments = this.payload.segments.filter((s) => {
+            const hasFrames = (s.images?.length ?? 0) > 0;
+            if (this.filterMode === "frames") {
+                return hasFrames;
+            }
+            if (this.filterMode === "highlights") {
+                return s.highlight || hasFrames;
+            }
+            return true;
+        });
 
         for (const seg of visibleSegments) {
             this.renderSegment(listEl, seg);
@@ -206,7 +243,7 @@ export class TranscriptReviewView extends ItemView {
 
     private renderSegment(parent: HTMLElement, seg: TranscriptSegment): void {
         const segEl = parent.createDiv({
-            cls: seg.highlight ? "wop-tr-segment is-highlight" : "wop-tr-segment",
+            cls: seg.highlight ? "wop-tr-segment wop-tr-seg is-highlight" : "wop-tr-segment wop-tr-seg",
         });
         segEl.dataset.timestamp = seg.timestamp;
 
@@ -228,6 +265,43 @@ export class TranscriptReviewView extends ItemView {
                 void this.insertQuoteIntoLeftNote(seg.timestamp, seg.text);
             });
         }
+
+        if (seg.images && seg.images.length > 0) {
+            const framesWrap = segEl.createDiv({ cls: "wop-tr-frames" });
+            for (const frame of seg.images) {
+                this.renderFrameCard(framesWrap, frame);
+            }
+        }
+    }
+
+    private renderFrameCard(parent: HTMLElement, frame: TranscriptFrame): void {
+        const cardEl = parent.createDiv({ cls: "wop-tr-frame-card" });
+
+        const imgEl = cardEl.createEl("img", {
+            cls: "wop-tr-frame-img",
+            attr: {
+                src: this.app.vault.adapter.getResourcePath(frame.path),
+                alt: frame.caption,
+                loading: "lazy",
+            },
+        });
+        imgEl.decoding = "async";
+
+        const metaEl = cardEl.createDiv({ cls: "wop-tr-frame-meta" });
+        const badgeRow = metaEl.createDiv({ cls: "wop-tr-frame-badges" });
+        badgeRow.createSpan({ cls: "wop-tr-frame-kind", text: frame.kind });
+        badgeRow.createSpan({ cls: "wop-tr-frame-ts", text: `[${frame.timestamp}]` });
+        metaEl.createDiv({ cls: "wop-tr-frame-caption", text: frame.caption });
+
+        const actionsRow = cardEl.createDiv({ cls: "wop-tr-inline-actions" });
+        const insertBtn = actionsRow.createEl("button", {
+            cls: "wop-tr-insert-img-btn",
+            text: "+ Insert image",
+        });
+        insertBtn.addEventListener("click", (evt) => {
+            evt.stopPropagation();
+            void this.insertFrameIntoLeftNote(frame);
+        });
     }
 
     private handleSelectionQuoteButton(): void {
@@ -279,30 +353,81 @@ export class TranscriptReviewView extends ItemView {
         this.floatingQuoteBtn = null;
     }
 
-    private async insertQuoteIntoLeftNote(timestamp: string, rawText: string): Promise<void> {
+    private async insertTextIntoPairedNote(block: string, successOpenMsg: string, successAppendMsg: string): Promise<void> {
         if (!this.viewState) {
             return;
         }
-
-        const quoteBlock = `> [${timestamp}] "${rawText.replace(/\s+/g, " ").trim()}"\n\n`;
 
         // Use paired left-pane MarkdownView leaf directly (avoids active-leaf null trap).
         const pairedLeaf = this.callbacks.getPairedNoteLeaf(this.viewState.notePath);
         if (pairedLeaf && pairedLeaf.view instanceof MarkdownView) {
             const editor = pairedLeaf.view.editor;
-            editor.replaceSelection(quoteBlock);
-            new Notice(`Quoted [${timestamp}] into note.`);
+            editor.replaceSelection(block);
+            new Notice(successOpenMsg);
             return;
         }
 
         // Fallback: append directly to the note file if the left pane was closed.
         const abstractFile = this.app.vault.getAbstractFileByPath(this.viewState.notePath);
         if (abstractFile instanceof TFile) {
-            await this.app.vault.append(abstractFile, `\n${quoteBlock}`);
-            new Notice(`Appended quote [${timestamp}] to note.`);
+            await this.app.vault.append(abstractFile, `\n${block}`);
+            new Notice(successAppendMsg);
         } else {
             new Notice("Target synthesis note could not be found.");
         }
+    }
+
+    private async insertQuoteIntoLeftNote(timestamp: string, rawText: string): Promise<void> {
+        const quoteBlock = `> [${timestamp}] "${rawText.replace(/\s+/g, " ").trim()}"\n\n`;
+        await this.insertTextIntoPairedNote(
+            quoteBlock,
+            `Quoted [${timestamp}] into note.`,
+            `Appended quote [${timestamp}] to note.`,
+        );
+    }
+
+    private async insertFrameIntoLeftNote(frame: TranscriptFrame): Promise<void> {
+        if (!this.viewState) {
+            return;
+        }
+
+        const adapter = this.app.vault.adapter;
+        if (!(await adapter.exists(frame.path))) {
+            new Notice("Cached frame image is no longer available.");
+            return;
+        }
+
+        const notePath = normalizePath(this.viewState.notePath);
+        const lastSlash = notePath.lastIndexOf("/");
+        const noteDir = lastSlash >= 0 ? notePath.slice(0, lastSlash) : "";
+        const attachmentsFolder = noteDir ? normalizePath(`${noteDir}/Attachments`) : "Attachments";
+
+        if (!this.app.vault.getAbstractFileByPath(attachmentsFolder)) {
+            await this.app.vault.createFolder(attachmentsFolder);
+        }
+
+        const jobSlug = this.viewState.jobId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 24) || "frame";
+        const tsSlug = frame.timestamp.replace(/[^0-9]/g, "-") || "00-00";
+        const baseName = `${jobSlug}-${frame.id}-${tsSlug}`;
+
+        let fileName = `${baseName}.jpg`;
+        let destPath = normalizePath(`${attachmentsFolder}/${fileName}`);
+        let suffix = 1;
+        while (this.app.vault.getAbstractFileByPath(destPath)) {
+            fileName = `${baseName}-${suffix}.jpg`;
+            destPath = normalizePath(`${attachmentsFolder}/${fileName}`);
+            suffix += 1;
+        }
+
+        const bytes = await adapter.readBinary(frame.path);
+        await this.app.vault.createBinary(destPath, bytes);
+
+        const embedBlock = `![[${fileName}]]\n> [${frame.timestamp}] ${frame.caption}\n\n`;
+        await this.insertTextIntoPairedNote(
+            embedBlock,
+            `Inserted image [${frame.timestamp}] into note.`,
+            `Appended image [${frame.timestamp}] to note.`,
+        );
     }
 
     private async completeAndPurge(): Promise<void> {
