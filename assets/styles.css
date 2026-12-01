@@ -644,20 +644,16 @@
 }
 
 
-/* ===== Clear File Tree Hierarchy: Parent Folder vs Child Folder vs Note ===== */
+/* ===== Clear File Tree Hierarchy: Parent Folder vs Child Folder vs Note (zero layout-shift) ===== */
 .wop-filetree-folder-root {
     font-weight: 700;
     border-left: 3px solid var(--wop-filetree-accent);
-    margin-top: 4px;
-    margin-bottom: 2px;
     box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
 }
 
 .wop-filetree-folder-child {
     font-weight: 600;
     border-left: 3px solid var(--wop-filetree-accent);
-    margin-top: 1px;
-    margin-bottom: 1px;
     border-radius: 6px;
 }
 
@@ -665,8 +661,6 @@
     font-weight: 400;
     border-left: 2px solid var(--wop-filetree-accent);
     border-radius: 4px;
-    margin-top: 1px;
-    margin-bottom: 1px;
 }
 
 .wop-filetree-folder .nav-folder-collapse-indicator {
@@ -700,6 +694,7 @@
 .wop-has-folder-note .nav-folder-title-content {
     text-decoration: underline;
     text-underline-offset: 3px;
+    cursor: pointer;
 }
 
 

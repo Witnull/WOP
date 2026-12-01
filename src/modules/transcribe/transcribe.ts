@@ -8,6 +8,7 @@ import {
     normalizePath,
 } from "obsidian";
 import { AssistantDotModule, focusMainObsidianWindow } from "../assistantDot/assistantDot";
+import { safeNoteTitle } from "../../utils/vaultPaths";
 import type { DotActivityState, DotQueueItem } from "../assistantDot/types";
 import { TranscribePipelineRunner } from "./pipeline";
 import { TranscriptReviewView } from "./reviewView";
@@ -25,10 +26,14 @@ interface TranscribePluginApi {
     };
     registerView: (type: string, creator: (leaf: WorkspaceLeaf) => TranscriptReviewView) => void;
     addCommand: (command: { id: string; name: string; callback: () => void }) => unknown;
+    registerEvent: (eventRef: unknown) => void;
     assistantDot?: AssistantDotModule;
 }
 
 const MAX_RECENT_JOBS = 5;
+const MAX_ACTIVE_QUEUED_JOBS = 5;
+const SUBMIT_COOLDOWN_MS = 2000;
+const RETRY_COOLDOWN_MS = 3000;
 const CACHE_FOLDER = ".obsidian/transcripts-cache";
 
 /**
@@ -71,6 +76,9 @@ export class TranscribeModule {
     private readonly runner = new TranscribePipelineRunner();
     private readonly jobs: TranscribeJob[] = [];
     private readonly pairedLeavesByNotePath = new Map<string, WorkspaceLeaf>();
+    private readonly inflightUrlKeys = new Set<string>();
+    private readonly lastRetryAtByJobId = new Map<string, number>();
+    private lastSubmitAt = 0;
     private isWorkerRunning = false;
 
     constructor(plugin: TranscribePluginApi) {
@@ -113,6 +121,28 @@ export class TranscribeModule {
             },
         });
 
+        this.plugin.addCommand({
+            id: "wop-transcribe-reopen-for-note",
+            name: "Transcribe: Reopen cached transcript for active note",
+            callback: () => {
+                const active = this.plugin.app.workspace.getActiveFile();
+                if (!active) {
+                    new Notice("Open a synthesis note first.");
+                    return;
+                }
+                void this.reopenCachedTranscriptForNote(active, true);
+            },
+        });
+
+        this.plugin.registerEvent(
+            this.plugin.app.workspace.on("file-open", (file) => {
+                if (!file || !this.plugin.settings.transcribe.enabled || !this.plugin.settings.transcribe.autoReopenCachedTranscript) {
+                    return;
+                }
+                void this.reopenCachedTranscriptForNote(file, false);
+            }),
+        );
+
         this.plugin.assistantDot?.registerMode({
             id: "transcribe",
             label: "Transcribe",
@@ -147,8 +177,41 @@ export class TranscribeModule {
             new Notice("Transcribe module is disabled in WOP settings.");
             return;
         }
+        if (!/^https?:\/\//i.test(url)) {
+            new Notice("Please enter a valid http(s) video URL.");
+            return;
+        }
 
-        void this.enqueueOrReuseCache(url);
+        const now = Date.now();
+        if (now - this.lastSubmitAt < SUBMIT_COOLDOWN_MS) {
+            new Notice("Please wait a moment before submitting another URL.");
+            return;
+        }
+        this.lastSubmitAt = now;
+
+        const targetKey = normalizeVideoUrl(url);
+        if (this.inflightUrlKeys.has(targetKey)) {
+            new Notice("This URL is already queued or running.");
+            return;
+        }
+
+        const alreadyActive = this.jobs.find(
+            (j) =>
+                normalizeVideoUrl(j.url) === targetKey &&
+                (j.status === "queued" ||
+                    j.status === "downloading" ||
+                    j.status === "transcribing" ||
+                    j.status === "highlighting"),
+        );
+        if (alreadyActive) {
+            new Notice(`Already in progress: ${alreadyActive.title}`);
+            return;
+        }
+
+        this.inflightUrlKeys.add(targetKey);
+        void this.enqueueOrReuseCache(url, targetKey).finally(() => {
+            this.inflightUrlKeys.delete(targetKey);
+        });
     }
 
     retryJob(jobId: string): void {
@@ -156,23 +219,34 @@ export class TranscribeModule {
         if (!job) {
             return;
         }
-        if (job.status === "downloading" || job.status === "transcribing" || job.status === "highlighting") {
-            new Notice("This job is already running.");
+        if (
+            job.status === "queued" ||
+            job.status === "downloading" ||
+            job.status === "transcribing" ||
+            job.status === "highlighting"
+        ) {
+            new Notice("This job is already queued or running.");
             return;
         }
+
+        const now = Date.now();
+        const lastRetry = this.lastRetryAtByJobId.get(jobId) ?? 0;
+        if (now - lastRetry < RETRY_COOLDOWN_MS) {
+            new Notice("Please wait a moment before retrying again.");
+            return;
+        }
+        this.lastRetryAtByJobId.set(jobId, now);
 
         job.status = "queued";
         job.progress = 0;
         job.errorMessage = undefined;
-        job.timestamp = Date.now();
+        job.timestamp = now;
         this.syncDotActivity("Retrying...");
         new Notice(`Retrying: ${job.title}`);
         void this.processQueue();
     }
 
-    private async enqueueOrReuseCache(url: string): Promise<void> {
-        const targetKey = normalizeVideoUrl(url);
-
+    private async enqueueOrReuseCache(url: string, targetKey: string): Promise<void> {
         // 1. Check active session list first.
         const existingInSession = this.jobs.find(
             (j) => normalizeVideoUrl(j.url) === targetKey && j.status === "ready",
@@ -207,7 +281,20 @@ export class TranscribeModule {
             return;
         }
 
-        // 3. No cache hit — queue fresh transcription run.
+        // 3. Enforce max active queue size before starting a new download/GPU job.
+        const activeCount = this.jobs.filter(
+            (j) =>
+                j.status === "queued" ||
+                j.status === "downloading" ||
+                j.status === "transcribing" ||
+                j.status === "highlighting",
+        ).length;
+        if (activeCount >= MAX_ACTIVE_QUEUED_JOBS) {
+            new Notice(`Transcribe queue is full (${MAX_ACTIVE_QUEUED_JOBS} active jobs). Wait for one to finish.`);
+            return;
+        }
+
+        // 4. No cache hit — queue fresh transcription run.
         const id = `job-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
         const cachePath = normalizePath(`${CACHE_FOLDER}/${id}.json`);
 
@@ -366,6 +453,68 @@ export class TranscribeModule {
         this.plugin.app.workspace.setActiveLeaf(leftLeaf, { focus: true });
     }
 
+
+    async reopenCachedTranscriptForNote(noteFile: TFile, notifyIfMissing: boolean): Promise<void> {
+        const cache = this.plugin.app.metadataCache.getFileCache(noteFile);
+        const fm = cache?.frontmatter as Record<string, unknown> | undefined;
+        if (!fm) {
+            if (notifyIfMissing) {
+                new Notice("This note does not have transcript metadata.");
+            }
+            return;
+        }
+
+        const adapter = this.plugin.app.vault.adapter;
+        let cachePath = typeof fm.transcript_cache === "string" ? normalizePath(fm.transcript_cache) : "";
+        let jobId = typeof fm.transcript_job_id === "string" ? fm.transcript_job_id : "";
+
+        // Fallback: match by frontmatter source URL in .obsidian/transcripts-cache/
+        if (!cachePath || !(await adapter.exists(cachePath))) {
+            const sourceUrl = typeof fm.source === "string" ? fm.source.trim() : "";
+            if (sourceUrl) {
+                const found = await this.findCachedTranscriptByUrl(normalizeVideoUrl(sourceUrl));
+                if (found) {
+                    cachePath = found.cachePath;
+                    jobId = found.payload.jobId || jobId || `cached-${Date.now().toString(36)}`;
+                }
+            }
+        }
+
+        if (!cachePath || !(await adapter.exists(cachePath))) {
+            if (notifyIfMissing) {
+                new Notice("No cached transcript remains for this note (already purged).");
+            }
+            return;
+        }
+
+        // Skip if a TranscriptReviewView is already open for this exact note & cache.
+        for (const leaf of this.plugin.app.workspace.getLeavesOfType(VIEW_TYPE_TRANSCRIPT_REVIEW)) {
+            const st = leaf.view.getState() as { notePath?: string; cachePath?: string };
+            if (st.notePath === noteFile.path && st.cachePath === cachePath) {
+                return;
+            }
+        }
+
+        const leftLeaf = this.resolvePairedNoteLeaf(noteFile.path) ?? this.plugin.app.workspace.getMostRecentLeaf();
+        if (leftLeaf) {
+            this.pairedLeavesByNotePath.set(noteFile.path, leftLeaf);
+        }
+
+        const rightLeaf = this.plugin.app.workspace.getLeaf("split", "vertical");
+        await rightLeaf.setViewState({
+            type: VIEW_TYPE_TRANSCRIPT_REVIEW,
+            active: false,
+            state: {
+                jobId: jobId || `cached-${Date.now().toString(36)}`,
+                cachePath,
+                notePath: noteFile.path,
+            },
+        });
+        if (leftLeaf) {
+            this.plugin.app.workspace.setActiveLeaf(leftLeaf, { focus: true });
+        }
+    }
+
     private async ensureSynthesisNote(job: TranscribeJob): Promise<TFile> {
         if (job.notePath) {
             const existing = this.plugin.app.vault.getAbstractFileByPath(job.notePath);
@@ -380,7 +529,7 @@ export class TranscribeModule {
             await this.plugin.app.vault.createFolder(folderPath);
         }
 
-        const safeTitle = job.title.replace(/[\\/:*?"<>|]+/g, "-").trim().slice(0, 80) || "Transcript";
+        const safeTitle = safeNoteTitle(job.title, "Transcript").slice(0, 100);
         const dateStamp = moment().format("YYYY-MM-DD");
         const buildPath = (name: string): string =>
             folderPath ? normalizePath(`${folderPath}/${name}.md`) : normalizePath(`${name}.md`);
@@ -400,6 +549,8 @@ export class TranscribeModule {
             fm.type = "video-distillation";
             fm.stt_engine = cfg.sttEngine;
             fm.llm_engine = cfg.llmMode;
+            fm.transcript_cache = job.cachePath;
+            fm.transcript_job_id = job.id;
         });
 
         return created;
@@ -426,11 +577,22 @@ export class TranscribeModule {
             await adapter.remove(cachePath);
         }
 
+        let purgedNotePath: string | undefined;
         const idx = this.jobs.findIndex((j) => j.id === jobId);
         if (idx >= 0) {
             const removed = this.jobs.splice(idx, 1)[0];
-            if (removed?.notePath) {
-                this.pairedLeavesByNotePath.delete(removed.notePath);
+            purgedNotePath = removed?.notePath;
+            if (purgedNotePath) {
+                this.pairedLeavesByNotePath.delete(purgedNotePath);
+            }
+        }
+        if (purgedNotePath) {
+            const noteFile = this.plugin.app.vault.getAbstractFileByPath(purgedNotePath);
+            if (noteFile instanceof TFile) {
+                await this.plugin.app.fileManager.processFrontMatter(noteFile, (fm: Record<string, unknown>) => {
+                    delete fm.transcript_cache;
+                    delete fm.transcript_job_id;
+                });
             }
         }
 

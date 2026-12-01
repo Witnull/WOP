@@ -50,6 +50,8 @@ export class AutoNoteFolderNRenameModule {
     private isSyncingRename = false;
     private explorerObserver: MutationObserver | null = null;
     private decorationScheduled = false;
+    private readonly pendingMutationRoots = new Set<HTMLElement>();
+    private readonly boundExplorerClick = (evt: MouseEvent): void => this.handleExplorerClick(evt);
 
     constructor(private readonly plugin: MyPlugin) {}
 
@@ -123,10 +125,8 @@ export class AutoNoteFolderNRenameModule {
             }),
         );
 
-        // 4. Click / Ctrl+Click folder name in File Explorer to open or create folder note
-        this.plugin.registerDomEvent(document, "click", (evt: MouseEvent) => {
-            this.handleExplorerClick(evt);
-        });
+        // 4. Capture-phase click on folder name text stops Obsidian's collapse toggle before it fires (zero stutter/conflict).
+        document.addEventListener("click", this.boundExplorerClick, true);
 
         // 5. Command Palette utilities
         this.plugin.addCommand({
@@ -156,6 +156,8 @@ export class AutoNoteFolderNRenameModule {
         if (vault.getAvailablePathForAttachments === this.patchedAttachmentPath) {
             vault.getAvailablePathForAttachments = this.originalAttachmentPath;
         }
+        document.removeEventListener("click", this.boundExplorerClick, true);
+        this.pendingMutationRoots.clear();
         this.explorerObserver?.disconnect();
         this.explorerObserver = null;
         this.clearExplorerDecorations();
@@ -228,8 +230,20 @@ export class AutoNoteFolderNRenameModule {
         if (containers.length === 0) {
             return;
         }
-        this.explorerObserver = new MutationObserver(() => {
-            this.scheduleDecorations();
+        this.explorerObserver = new MutationObserver((mutations) => {
+            let hasElementAdded = false;
+            for (const m of mutations) {
+                for (let i = 0; i < m.addedNodes.length; i += 1) {
+                    const node = m.addedNodes[i];
+                    if (node instanceof HTMLElement) {
+                        this.pendingMutationRoots.add(node);
+                        hasElementAdded = true;
+                    }
+                }
+            }
+            if (hasElementAdded) {
+                this.scheduleDecorations();
+            }
         });
         containers.forEach((c) => {
             this.explorerObserver?.observe(c, { childList: true, subtree: true });
@@ -243,8 +257,57 @@ export class AutoNoteFolderNRenameModule {
         this.decorationScheduled = true;
         window.requestAnimationFrame(() => {
             this.decorationScheduled = false;
-            this.refreshExplorerDecorations();
+            if (this.pendingMutationRoots.size > 0) {
+                const roots = Array.from(this.pendingMutationRoots);
+                this.pendingMutationRoots.clear();
+                this.decorateSubtrees(roots);
+            } else {
+                this.refreshExplorerDecorations();
+            }
         });
+    }
+
+    private decorateSubtrees(roots: HTMLElement[]): void {
+        const cfg = this.plugin.settings.autoFolderNoteAndRename;
+        if (!cfg.enabled) {
+            return;
+        }
+        for (const root of roots) {
+            const folders = root.matches(".nav-folder-title[data-path]")
+                ? [root]
+                : Array.from(root.querySelectorAll<HTMLElement>(".nav-folder-title[data-path]"));
+            for (const folderEl of folders) {
+                const folderPath = folderEl.getAttribute("data-path")?.trim();
+                let shouldUnderline = false;
+                if (folderPath && folderPath !== "/") {
+                    const folder = this.plugin.app.vault.getAbstractFileByPath(folderPath);
+                    if (folder instanceof TFolder && this.getFolderNote(folder)) {
+                        shouldUnderline = cfg.underlineFolderWithNote;
+                    }
+                }
+                if (folderEl.classList.contains("wop-has-folder-note") !== shouldUnderline) {
+                    folderEl.classList.toggle("wop-has-folder-note", shouldUnderline);
+                }
+            }
+
+            if (cfg.hideFolderNotesInExplorer) {
+                const files = root.matches(".nav-file-title[data-path]")
+                    ? [root]
+                    : Array.from(root.querySelectorAll<HTMLElement>(".nav-file-title[data-path]"));
+                for (const fileTitleEl of files) {
+                    const navFile = fileTitleEl.closest<HTMLElement>(".nav-file");
+                    const path = fileTitleEl.getAttribute("data-path")?.trim();
+                    if (!navFile || !path) {
+                        continue;
+                    }
+                    const abstractFile = this.plugin.app.vault.getAbstractFileByPath(path);
+                    const shouldHide = abstractFile instanceof TFile && this.isFolderNoteFile(abstractFile);
+                    if (navFile.classList.contains("wop-hidden-folder-note") !== shouldHide) {
+                        navFile.classList.toggle("wop-hidden-folder-note", shouldHide);
+                    }
+                }
+            }
+        }
     }
 
     private clearExplorerDecorations(): void {
@@ -684,9 +747,7 @@ export class AutoNoteFolderNRenameModule {
                 .replace(/\{counter\}/g, String(counter))
                 .replace(/\{date\}/g, dateStr)
                 .replace(/\{time\}/g, timeStr)
-                .replace(/[\\/:*?"<>|]+/g, "-")
                 .trim();
-
             const safeStem = safeNoteTitle(rawStem, note.basename);
             const stem = hasCounter || counter === 1 ? safeStem : `${safeStem}_${counter}`;
             const candidate = `${stem || note.basename}.${ext}`;

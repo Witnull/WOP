@@ -203,6 +203,7 @@ export function generateRandomFolderColor(): string {
 export class FileTreeColoringModule {
     private observer: MutationObserver | null = null;
     private scheduled = false;
+    private readonly pendingAddedNodes = new Set<HTMLElement>();
     private pendingInitSave = false;
 
     private readonly folderColorCache = new Map<string, string>();
@@ -294,8 +295,20 @@ export class FileTreeColoringModule {
             return;
         }
 
-        this.observer = new MutationObserver(() => {
-            this.scheduleApply();
+        this.observer = new MutationObserver((mutations) => {
+            let found = false;
+            for (const m of mutations) {
+                for (let i = 0; i < m.addedNodes.length; i += 1) {
+                    const node = m.addedNodes[i];
+                    if (node instanceof HTMLElement) {
+                        this.pendingAddedNodes.add(node);
+                        found = true;
+                    }
+                }
+            }
+            if (found) {
+                this.scheduleApply();
+            }
         });
 
         containers.forEach((container) => {
@@ -310,6 +323,7 @@ export class FileTreeColoringModule {
         this.observer?.disconnect();
         this.observer = null;
         this.scheduled = false;
+        this.pendingAddedNodes.clear();
     }
 
     private scheduleApply(): void {
@@ -319,7 +333,20 @@ export class FileTreeColoringModule {
         this.scheduled = true;
         window.requestAnimationFrame(() => {
             this.scheduled = false;
-            this.applyToVisibleItems();
+            if (this.pendingAddedNodes.size > 0) {
+                const roots = Array.from(this.pendingAddedNodes);
+                this.pendingAddedNodes.clear();
+                for (const root of roots) {
+                    if (root.matches(".nav-file-title, .nav-folder-title")) {
+                        this.applyToItem(root);
+                    }
+                    root.querySelectorAll<HTMLElement>(".nav-file-title, .nav-folder-title").forEach((el) => {
+                        this.applyToItem(el);
+                    });
+                }
+            } else {
+                this.applyToVisibleItems();
+            }
         });
     }
 

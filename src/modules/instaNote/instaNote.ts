@@ -14,6 +14,7 @@ import {
 } from "obsidian";
 import { AssistantDotModule, getElectronRemote } from "../assistantDot/assistantDot";
 import type { InstaNoteSettings } from "./settings";
+import { safeNoteTitle } from "../../utils/vaultPaths";
 
 interface InstaNotePluginApi {
     app: App;
@@ -107,6 +108,7 @@ export class InstaNoteModule {
     private readonly plugin: InstaNotePluginApi;
     private readonly trackedLeaves = new WeakSet<WorkspaceLeaf>();
     private readonly breadcrumbSyncCallbacks = new Map<WorkspaceLeaf, (file: TFile) => void>();
+    private activePopoutLeaf: WorkspaceLeaf | null = null;
 
     constructor(plugin: InstaNotePluginApi) {
         this.plugin = plugin;
@@ -168,6 +170,7 @@ export class InstaNoteModule {
     destroy(): void {
         this.plugin.assistantDot?.unregisterMode("insta-note");
         this.breadcrumbSyncCallbacks.clear();
+        this.activePopoutLeaf = null;
     }
 
     async openInstaNotePopout(): Promise<void> {
@@ -177,12 +180,18 @@ export class InstaNoteModule {
             return;
         }
 
+        // Reuse and focus the existing Insta Note popout window if it is still open.
+        if (this.focusExistingPopout()) {
+            return;
+        }
+
         const leaf = this.plugin.app.workspace.openPopoutLeaf({
             size: {
                 width: cfg.popoutWidth,
                 height: cfg.popoutHeight,
             },
         });
+        this.activePopoutLeaf = leaf;
         this.trackedLeaves.add(leaf);
 
         const initialFile = this.resolveInitialNote();
@@ -194,6 +203,60 @@ export class InstaNoteModule {
             this.configurePopoutWindow(leaf);
             this.mountNavigator(leaf, initialFile);
         }, 60);
+    }
+
+    private focusExistingPopout(): boolean {
+        const leaf = this.activePopoutLeaf;
+        if (!leaf) {
+            return false;
+        }
+
+        let container: HTMLElement | null = null;
+        try {
+            container = this.getLeafContainer(leaf);
+        } catch {
+            this.activePopoutLeaf = null;
+            return false;
+        }
+
+        if (!container?.isConnected) {
+            this.activePopoutLeaf = null;
+            return false;
+        }
+
+        const leafWin = (container as HTMLElement & { win?: Window }).win;
+        if (!leafWin || leafWin.closed) {
+            this.activePopoutLeaf = null;
+            return false;
+        }
+
+        const remote = getElectronRemote(leafWin);
+        if (remote) {
+            try {
+                const browserWin = remote.getCurrentWindow();
+                if (browserWin.isDestroyed()) {
+                    this.activePopoutLeaf = null;
+                    return false;
+                }
+                if (browserWin.isMinimized()) {
+                    browserWin.restore();
+                }
+                browserWin.show();
+                const stayOnTop = this.plugin.settings.instaNote.alwaysOnTop;
+                browserWin.setAlwaysOnTop(true, "floating");
+                browserWin.focus();
+                if (!stayOnTop) {
+                    browserWin.setAlwaysOnTop(false);
+                }
+            } catch {
+                leafWin.focus();
+            }
+        } else {
+            leafWin.focus();
+        }
+
+        this.plugin.app.workspace.setActiveLeaf(leaf, { focus: true });
+        return true;
     }
 
     private resolveInitialNote(): TFile | null {
@@ -287,6 +350,9 @@ export class InstaNoteModule {
             }
 
             browserWin.on("close", () => {
+                if (this.activePopoutLeaf === leaf) {
+                    this.activePopoutLeaf = null;
+                }
                 this.breadcrumbSyncCallbacks.delete(leaf);
                 let dirty = false;
                 if (this.plugin.settings.instaNote.rememberSize && !browserWin.isDestroyed()) {
@@ -886,9 +952,10 @@ export class InstaNoteModule {
         }
 
         const stamp = moment().format("YYYY-MM-DD HH-mm-ss");
-        const safeBase = (customTitle ? customTitle : `${cfg.filenamePrefix} ${stamp}`)
-            .replace(/[\\/:*?"<>|]+/g, "-")
-            .trim();
+        const safeBase = safeNoteTitle(
+            customTitle ? customTitle : `${cfg.filenamePrefix} ${stamp}`,
+            `${cfg.filenamePrefix} ${stamp}`,
+        );
 
         const buildPath = (name: string): string =>
             normalizedFolder ? normalizePath(`${normalizedFolder}/${name}.md`) : normalizePath(`${name}.md`);

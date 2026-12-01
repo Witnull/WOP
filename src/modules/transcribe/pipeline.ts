@@ -6,6 +6,14 @@ import { requestUrl } from "obsidian";
 import type { TranscribeSettings } from "./settings";
 import type { TranscribeJobStatus, TranscriptSegment } from "./types";
 
+const UTF8_SPAWN_ENV: NodeJS.ProcessEnv = {
+    ...process.env,
+    PYTHONUTF8: "1",
+    PYTHONIOENCODING: "utf-8",
+    LANG: "C.UTF-8",
+    LC_ALL: "C.UTF-8",
+};
+
 export interface PipelineProgressEvent {
     status: TranscribeJobStatus;
     progress: number;
@@ -159,7 +167,7 @@ function runQuickCommand(
     timeoutMs = 15000,
 ): Promise<{ code: number | null; stdout: string; stderr: string }> {
     return new Promise((resolve, reject) => {
-        const child = spawn(command, args, { windowsHide: true });
+        const child = spawn(command, args, { windowsHide: true, env: UTF8_SPAWN_ENV });
         let stdout = "";
         let stderr = "";
         let settled = false;
@@ -513,7 +521,7 @@ export class TranscribePipelineRunner {
         } = {},
     ): Promise<{ stdout: string; stderr: string }> {
         return new Promise((resolve, reject) => {
-            const child = spawn(command, args, { windowsHide: true });
+            const child = spawn(command, args, { windowsHide: true, env: UTF8_SPAWN_ENV });
             this.activeProcesses.add(child);
 
             let stdout = "";
@@ -570,15 +578,19 @@ export class TranscribePipelineRunner {
 
     private async fetchTitle(url: string, settings: TranscribeSettings): Promise<string> {
         try {
+            // --dump-single-json emits ASCII-escaped Unicode (\uXXXX), preventing Windows ANSI/CP1252 mojibake.
             const { stdout } = await this.spawnTracked(settings.ytDlpPath, [
                 "--no-playlist",
-                "--print",
-                "%(title)s",
+                "--skip-download",
+                "--dump-single-json",
+                "--encoding",
+                "utf-8",
                 url,
             ]);
-            const firstLine = stdout.split(/\r?\n/).find((l) => l.trim().length > 0)?.trim();
-            if (firstLine) {
-                return firstLine;
+            const meta = JSON.parse(stdout) as { title?: unknown; fulltitle?: unknown };
+            const title = String(meta.title ?? meta.fulltitle ?? "").trim();
+            if (title) {
+                return title;
             }
         } catch {
             // Fallback to URL-derived title.
@@ -917,7 +929,7 @@ export class TranscribePipelineRunner {
         const port = parsed.port || "8080";
         const args = buildLlamaServerArgs(settings, host, port);
 
-        const serverProc = spawn(settings.llamaServerPath, args, { windowsHide: true });
+        const serverProc = spawn(settings.llamaServerPath, args, { windowsHide: true, env: UTF8_SPAWN_ENV });
         this.activeProcesses.add(serverProc);
 
         let stderrTail = "";

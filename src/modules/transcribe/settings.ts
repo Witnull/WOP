@@ -17,6 +17,7 @@ export type WhisperParallelMode = "auto" | "1" | "2" | "3" | "4";
 
 export interface TranscribeSettings {
     enabled: boolean;
+    autoReopenCachedTranscript: boolean;
     targetFolder: string;
     ytDlpPath: string;
     ffmpegPath: string;
@@ -51,6 +52,7 @@ export const DEFAULT_HIGHLIGHT_PROMPT =
 
 export const DEFAULT_TRANSCRIBE_SETTINGS: TranscribeSettings = {
     enabled: true,
+    autoReopenCachedTranscript: true,
     targetFolder: "",
     ytDlpPath: "yt-dlp",
     ffmpegPath: "ffmpeg",
@@ -141,6 +143,7 @@ export function normalizeTranscribeSettings(
 
     return {
         enabled: data?.enabled ?? DEFAULT_TRANSCRIBE_SETTINGS.enabled,
+        autoReopenCachedTranscript: data?.autoReopenCachedTranscript ?? DEFAULT_TRANSCRIBE_SETTINGS.autoReopenCachedTranscript,
         targetFolder: folder,
         ytDlpPath: String(data?.ytDlpPath ?? DEFAULT_TRANSCRIBE_SETTINGS.ytDlpPath).trim() || "yt-dlp",
         ffmpegPath: String(data?.ffmpegPath ?? DEFAULT_TRANSCRIBE_SETTINGS.ffmpegPath).trim() || "ffmpeg",
@@ -273,6 +276,16 @@ export class TranscribeSettingsRenderer {
             .addToggle((toggle) =>
                 toggle.setValue(cfg.enabled).onChange(async (value) => {
                     cfg.enabled = value;
+                    await this.plugin.saveSettings();
+                }),
+            );
+
+        new Setting(containerEl)
+            .setName("Auto-reopen cached transcript with note")
+            .setDesc("When opening a synthesis note whose transcript cache still exists, automatically reopen the right-pane Highlight Viewer.")
+            .addToggle((toggle) =>
+                toggle.setValue(cfg.autoReopenCachedTranscript).onChange(async (value) => {
+                    cfg.autoReopenCachedTranscript = value;
                     await this.plugin.saveSettings();
                 }),
             );
