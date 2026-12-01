@@ -1,9 +1,21 @@
 import { TFolder, normalizePath, type Vault } from "obsidian";
 
+const WINDOWS_RESERVED_NAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?=\.|$)/i;
+
 /** Accept vault-relative folders only; an empty path denotes the vault root. */
 export function vaultFolder(value: string): string {
-    const path = value.trim().replace(/\\/g, "/");
-    if (/^[a-z]:/i.test(path) || path.startsWith("//") || path.split("/").includes("..")) {
+    const trimmed = value.trim();
+    if (!trimmed || trimmed === "/") {
+        return "";
+    }
+    const path = trimmed.replace(/\\/g, "/");
+    const segments = path.split("/");
+    if (
+        /^[a-z]:/i.test(path)
+        || path.startsWith("/")
+        || segments.includes("..")
+        || segments.includes(".")
+    ) {
         throw new Error("Choose a folder inside the vault.");
     }
     return normalizePath(path).replace(/^\/+|\/+$/g, "");
@@ -31,9 +43,20 @@ export async function ensureVaultFolder(vault: Vault, value: string): Promise<st
 }
 
 export function safeNoteTitle(value: string, fallback = "Untitled"): string {
-    const title = value.replace(/[\\/:*?"<>|\[\]#^\u0000-\u001f]/g, " ")
-        .replace(/\s+/g, " ").replace(/^[. ]+|[. ]+$/g, "").slice(0, 180).trim();
-    return title || fallback;
+    const title = value
+        .replace(/[\\/:*?"<>|\[\]#^\u0000-\u001f]/g, " ")
+        .replace(/\s+/g, " ")
+        .replace(/^[. ]+|[. ]+$/g, "")
+        .slice(0, 180)
+        .replace(/[. ]+$/g, "")
+        .trim();
+    if (!title) {
+        return fallback;
+    }
+    if (WINDOWS_RESERVED_NAME_RE.test(title)) {
+        return title.replace(WINDOWS_RESERVED_NAME_RE, "$1_");
+    }
+    return title;
 }
 
 export function notePath(folder: string, name: string): string {

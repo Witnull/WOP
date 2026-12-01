@@ -1,4 +1,4 @@
-import { App, Editor, MarkdownPostProcessorContext, Menu, Notice } from "obsidian";
+import { App, Editor, MarkdownPostProcessorContext, MarkdownRenderChild, Menu, Notice } from "obsidian";
 import type { CodeExecutorSettings } from "./settings";
 
 interface CodeExecutorPluginApi {
@@ -32,7 +32,23 @@ interface ParsedExecutorSource {
     disableInputs: boolean;
 }
 
-function formatValue(value: unknown): string {
+class CodeExecutorRenderChild extends MarkdownRenderChild {
+    private readonly onUnloadCallback: () => void;
+
+    constructor(containerEl: HTMLElement, onUnloadCallback: () => void) {
+        super(containerEl);
+        this.onUnloadCallback = onUnloadCallback;
+    }
+
+    override onunload(): void {
+        this.onUnloadCallback();
+    }
+}
+
+const VALID_GROUPED_NUMBER_RE = /^-?\d{1,3}(?:,\d{3})+(?:\.\d+)?$/;
+const VALID_PLAIN_NUMBER_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/;
+
+function formatValue(value: unknown, seen: WeakSet<object> = new WeakSet()): string {
     if (value === undefined) {
         return "undefined";
     }
@@ -62,18 +78,56 @@ function formatValue(value: unknown): string {
         return value.name ? `[Function ${value.name}]` : "[Function anonymous]";
     }
 
+    if (value instanceof Error) {
+        return value.message ? `${value.name}: ${value.message}` : value.name;
+    }
+
+    if (value instanceof RegExp) {
+        return value.toString();
+    }
+
+    if (value instanceof Date) {
+        return Number.isNaN(value.getTime()) ? "Invalid Date" : value.toISOString();
+    }
+
+    if (value instanceof Promise) {
+        return "[Promise]";
+    }
+
+    if (value instanceof Map) {
+        if (seen.has(value)) {
+            return "[Circular Map]";
+        }
+        seen.add(value);
+        const entries = Array.from(value.entries())
+            .map(([k, v]) => `${formatValue(k, seen)} => ${formatValue(v, seen)}`)
+            .join(", ");
+        return `Map(${value.size}) { ${entries} }`;
+    }
+
+    if (value instanceof Set) {
+        if (seen.has(value)) {
+            return "[Circular Set]";
+        }
+        seen.add(value);
+        const items = Array.from(value.values())
+            .map((v) => formatValue(v, seen))
+            .join(", ");
+        return `Set(${value.size}) { ${items} }`;
+    }
+
     try {
         const serialized = JSON.stringify(value, null, 2);
         if (typeof serialized === "string") {
             return serialized;
         }
-    } catch (_error) {
+    } catch {
         // Fallback to String conversion below.
     }
 
     try {
         return String(value);
-    } catch (_error) {
+    } catch {
         return "[Unprintable value]";
     }
 }
@@ -109,11 +163,20 @@ function createInputLookupProxy(values: Record<string, string>): Record<string, 
 }
 
 function parseNumericCandidate(value: string): string | null {
-    const compact = value.trim().replace(/,/g, "");
-    if (!compact) {
+    const trimmed = value.trim();
+    if (!trimmed) {
         return null;
     }
-    return /^-?\d+(?:\.\d+)?$/.test(compact) ? compact : null;
+
+    if (VALID_GROUPED_NUMBER_RE.test(trimmed)) {
+        return trimmed.replace(/,/g, "");
+    }
+
+    if (VALID_PLAIN_NUMBER_RE.test(trimmed)) {
+        return trimmed;
+    }
+
+    return null;
 }
 
 function formatNumericWithSeparators(value: string): string | null {
@@ -129,8 +192,128 @@ function formatNumericWithSeparators(value: string): string | null {
     return fractionPart !== undefined ? `${sign}${integerPart}.${fractionPart}` : `${sign}${integerPart}`;
 }
 
+function splitTopLevelCommas(raw: string): string[] {
+    const chunks: string[] = [];
+    let current = "";
+    let quote: "'" | '"' | null = null;
+    let escaped = false;
+    let bracketDepth = 0;
+    let braceDepth = 0;
+    let parenDepth = 0;
+
+    for (let i = 0; i < raw.length; i++) {
+        const ch = raw[i] ?? "";
+
+        if (quote !== null) {
+            current += ch;
+            if (escaped) {
+                escaped = false;
+            } else if (ch === "\\") {
+                escaped = true;
+            } else if (ch === quote) {
+                quote = null;
+            }
+            continue;
+        }
+
+        if (ch === "'" || ch === '"') {
+            quote = ch;
+            current += ch;
+            continue;
+        }
+
+        if (ch === "[") {
+            bracketDepth++;
+            current += ch;
+            continue;
+        }
+        if (ch === "]" && bracketDepth > 0) {
+            bracketDepth--;
+            current += ch;
+            continue;
+        }
+        if (ch === "{") {
+            braceDepth++;
+            current += ch;
+            continue;
+        }
+        if (ch === "}" && braceDepth > 0) {
+            braceDepth--;
+            current += ch;
+            continue;
+        }
+        if (ch === "(") {
+            parenDepth++;
+            current += ch;
+            continue;
+        }
+        if (ch === ")" && parenDepth > 0) {
+            parenDepth--;
+            current += ch;
+            continue;
+        }
+
+        if (ch === "," && bracketDepth === 0 && braceDepth === 0 && parenDepth === 0) {
+            const trimmed = current.trim();
+            if (trimmed) {
+                chunks.push(trimmed);
+            }
+            current = "";
+            continue;
+        }
+
+        current += ch;
+    }
+
+    const tail = current.trim();
+    if (tail) {
+        chunks.push(tail);
+    }
+
+    return chunks;
+}
+
+function stripMatchingQuotes(value: string): string {
+    if (
+        value.length >= 2 &&
+        ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'")))
+    ) {
+        return value.slice(1, -1);
+    }
+    return value;
+}
+
+function isWrappedInBrackets(value: string): boolean {
+    if (value.length < 2) {
+        return false;
+    }
+    return (
+        (value.startsWith("[") && value.endsWith("]")) ||
+        (value.startsWith("{") && value.endsWith("}")) ||
+        (value.startsWith("(") && value.endsWith(")"))
+    );
+}
+
+function formatInputDefaultForDirective(value: string): string {
+    if (!value) {
+        return "";
+    }
+    if (!value.includes(",")) {
+        return value;
+    }
+    if (
+        (value.startsWith('"') && value.endsWith('"')) ||
+        (value.startsWith("'") && value.endsWith("'")) ||
+        isWrappedInBrackets(value)
+    ) {
+        return value;
+    }
+    return JSON.stringify(value);
+}
+
 export class CodeExecutorModule {
     private readonly plugin: CodeExecutorPluginApi;
+    private nextCardId = 1;
 
     constructor(plugin: CodeExecutorPluginApi) {
         this.plugin = plugin;
@@ -138,8 +321,8 @@ export class CodeExecutorModule {
 
     register(): void {
         const language = this.plugin.settings.codeExecutor.codeBlockLanguage;
-        this.plugin.registerMarkdownCodeBlockProcessor(language, (source, el) => {
-            this.renderExecutor(source, el);
+        this.plugin.registerMarkdownCodeBlockProcessor(language, (source, el, ctx) => {
+            this.renderExecutor(source, el, ctx);
         });
 
         this.plugin.registerEvent(
@@ -154,13 +337,17 @@ export class CodeExecutorModule {
             return;
         }
 
-        const selected = editor.getSelection().trim();
-        if (!selected) {
+        const selection = editor.getSelection();
+        if (!selection.trim()) {
             return;
         }
 
-        const inputsDirective = this.convertConstSelectionToInputsDirective(selected);
-        if (!inputsDirective) {
+        if (!this.isSelectionInsideExecutorBlock(editor)) {
+            return;
+        }
+
+        const replacement = this.convertConstSelectionToInputsDirective(selection);
+        if (!replacement) {
             return;
         }
 
@@ -169,22 +356,96 @@ export class CodeExecutorModule {
                 .setTitle("Code executor: Convert const to @inputs")
                 .setIcon("wand-sparkles")
                 .onClick(() => {
-                    editor.replaceSelection(inputsDirective);
+                    editor.replaceSelection(replacement);
                     new Notice("Converted const declaration(s) to @inputs.");
                 });
         });
     }
 
-    private renderExecutor(source: string, el: HTMLElement): void {
+    private isSelectionInsideExecutorBlock(editor: Editor): boolean {
+        const targetLanguage = this.plugin.settings.codeExecutor.codeBlockLanguage.trim().toLowerCase();
+        if (!targetLanguage) {
+            return false;
+        }
+
+        const from = editor.getCursor("from");
+        const to = editor.getCursor("to");
+        const startLine = Math.min(from.line, to.line);
+        const endLine = Math.max(from.line, to.line);
+
+        let inFence = false;
+        let fenceChar = "";
+        let fenceLength = 0;
+        let fenceLang = "";
+        let openLine = -1;
+
+        const totalLines = editor.lineCount();
+        for (let lineIdx = 0; lineIdx < totalLines; lineIdx++) {
+            const text = editor.getLine(lineIdx);
+            if (!inFence) {
+                const openMatch = text.match(/^\s*(`{3,}|~{3,})\s*([^\s`~]*)/);
+                if (openMatch) {
+                    const marker = openMatch[1] ?? "";
+                    inFence = true;
+                    fenceChar = marker[0] ?? "`";
+                    fenceLength = marker.length;
+                    fenceLang = (openMatch[2] ?? "").trim().toLowerCase();
+                    openLine = lineIdx;
+                }
+                continue;
+            }
+
+            const trimmed = text.trim();
+            const isClosingFence =
+                trimmed.length >= fenceLength && [...trimmed].every((ch) => ch === fenceChar);
+
+            if (isClosingFence) {
+                if (startLine > openLine && endLine < lineIdx) {
+                    return fenceLang === targetLanguage;
+                }
+                inFence = false;
+                fenceChar = "";
+                fenceLength = 0;
+                fenceLang = "";
+                openLine = -1;
+                if (lineIdx >= endLine) {
+                    return false;
+                }
+            }
+        }
+
+        if (inFence && startLine > openLine && endLine < totalLines) {
+            return fenceLang === targetLanguage;
+        }
+
+        return false;
+    }
+
+    private renderExecutor(source: string, el: HTMLElement, ctx: MarkdownPostProcessorContext): void {
         if (!this.plugin.settings.codeExecutor.enabled) {
-            const disabledEl = el.createDiv({ cls: "wop-exec-disabled" });
-            disabledEl.setText("Code executor is disabled in settings.");
+            el.empty();
+            const preEl = el.createEl("pre");
+            preEl.createEl("code", { text: source });
             return;
         }
 
         el.empty();
+        const cardId = this.nextCardId++;
         const parsed = this.parseExecutorSource(source);
         const cardEl = el.createDiv({ cls: "wop-exec" });
+
+        let isMounted = true;
+        let currentRunId = 0;
+        let activeController: AbortController | null = null;
+
+        ctx.addChild(
+            new CodeExecutorRenderChild(cardEl, () => {
+                isMounted = false;
+                currentRunId++;
+                activeController?.abort();
+                activeController = null;
+            }),
+        );
 
         const headerEl = cardEl.createDiv({ cls: "wop-exec-header" });
         const titleEl = headerEl.createDiv({ cls: "wop-exec-title" });
@@ -210,31 +471,34 @@ export class CodeExecutorModule {
                 inputValues.input = "";
                 this.bindInputFormatting(inputEl, "input", inputValues, "");
             } else {
-                parsed.inputSpecs.forEach((spec) => {
+                parsed.inputSpecs.forEach((spec, index) => {
+                    const inputId = `wop-exec-input-${cardId}-${index}-${spec.key}`;
                     const fieldEl = controlsEl.createDiv({ cls: "wop-exec-field" });
-                    fieldEl.createEl("label", { cls: "wop-exec-field-label", text: spec.key });
+                    const labelEl = fieldEl.createEl("label", {
+                        cls: "wop-exec-field-label",
+                        text: spec.key,
+                    });
+                    labelEl.htmlFor = inputId;
                     const inputEl = fieldEl.createEl("input", {
                         type: "text",
                         placeholder: spec.defaultValue || spec.key,
                         cls: "wop-exec-input",
                     });
+                    inputEl.id = inputId;
                     this.bindInputFormatting(inputEl, spec.key, inputValues, spec.defaultValue);
                 });
             }
         }
 
-        const runBtn = document.createElement("button");
-        runBtn.setText("Activate");
-        runBtn.addClass("mod-cta", "wop-exec-run");
-
-        if (this.plugin.settings.codeExecutor.activateButtonPlacement === "header") {
-            headerActionsEl.appendChild(runBtn);
-        }
-
         const outputActionsEl = bodyEl.createDiv({ cls: "wop-exec-output-actions" });
-        if (this.plugin.settings.codeExecutor.activateButtonPlacement === "before-output") {
-            outputActionsEl.appendChild(runBtn);
-        }
+        const runBtnParent =
+            this.plugin.settings.codeExecutor.activateButtonPlacement === "header"
+                ? headerActionsEl
+                : outputActionsEl;
+        const runBtn = runBtnParent.createEl("button", {
+            text: "Activate",
+            cls: "mod-cta wop-exec-run",
+        });
 
         const outputWrapEl = bodyEl.createDiv({ cls: "wop-exec-output-wrap" });
         const outputLabelEl = outputWrapEl.createDiv({ cls: "wop-exec-output-label" });
@@ -253,15 +517,59 @@ export class CodeExecutorModule {
         });
 
         runBtn.addEventListener("click", () => {
-            this.executeSource(parsed.executableSource, inputValues, outputEl);
+            if (!isMounted) {
+                return;
+            }
+
+            if (!isExpanded) {
+                isExpanded = true;
+                bodyEl.removeClass("is-collapsed");
+                toggleBtn.setText("Hide");
+            }
+
+            currentRunId++;
+            const runId = currentRunId;
+            activeController?.abort();
+            const controller = new AbortController();
+            activeController = controller;
+
+            const isStale = (): boolean =>
+                !isMounted || runId !== currentRunId || !outputEl.isConnected;
+
+            void this.executeSource(
+                parsed.executableSource,
+                inputValues,
+                outputEl,
+                controller.signal,
+                isStale,
+            ).finally(() => {
+                if (activeController === controller) {
+                    activeController = null;
+                }
+            });
         });
     }
 
-    private executeSource(source: string, inputValues: Record<string, string>, outputEl: HTMLElement): void {
+    private async executeSource(
+        source: string,
+        inputValues: Record<string, string>,
+        outputEl: HTMLElement,
+        signal: AbortSignal,
+        isStale: () => boolean,
+    ): Promise<void> {
+        if (isStale()) {
+            return;
+        }
+
+        outputEl.setText("");
+
         const lines: string[] = [];
         const maxLines = this.plugin.settings.codeExecutor.maxOutputLines;
 
         const appendLine = (line: string): void => {
+            if (isStale()) {
+                return;
+            }
             lines.push(line);
             if (lines.length > maxLines) {
                 lines.splice(0, lines.length - maxLines);
@@ -270,10 +578,10 @@ export class CodeExecutorModule {
         };
 
         const proxy: ConsoleProxy = {
-            log: (...args) => appendLine(args.map(formatValue).join(" ")),
-            info: (...args) => appendLine(args.map(formatValue).join(" ")),
-            warn: (...args) => appendLine(`WARN: ${args.map(formatValue).join(" ")}`),
-            error: (...args) => appendLine(`ERROR: ${args.map(formatValue).join(" ")}`),
+            log: (...args) => appendLine(args.map((arg) => formatValue(arg)).join(" ")),
+            info: (...args) => appendLine(args.map((arg) => formatValue(arg)).join(" ")),
+            warn: (...args) => appendLine(`WARN: ${args.map((arg) => formatValue(arg)).join(" ")}`),
+            error: (...args) => appendLine(`ERROR: ${args.map((arg) => formatValue(arg)).join(" ")}`),
         };
 
         try {
@@ -281,21 +589,32 @@ export class CodeExecutorModule {
                 "input",
                 "inputs",
                 "console",
+                "signal",
                 `"use strict";\n${source}`,
             ) as (
                 inputValue: string,
                 inputsMap: Record<string, string>,
                 scopedConsole: ConsoleProxy,
+                abortSignal: AbortSignal,
             ) => unknown;
 
-            const legacyInput = inputValues.input ?? "";
-            const proxiedInputs = createInputLookupProxy(inputValues);
-            const result = fn(legacyInput, proxiedInputs, proxy);
+            const snapshot = { ...inputValues };
+            const legacyInput = snapshot.input ?? "";
+            const proxiedInputs = createInputLookupProxy(snapshot);
+            const result = await Promise.resolve(fn(legacyInput, proxiedInputs, proxy, signal));
+
+            if (isStale()) {
+                return;
+            }
+
             if (result !== undefined) {
                 appendLine(`=> ${formatValue(result)}`);
             }
         } catch (error) {
-            appendLine(`ERROR: ${String(error)}`);
+            if (isStale()) {
+                return;
+            }
+            appendLine(`ERROR: ${formatValue(error)}`);
             new Notice("Code executor failed. Check output panel for details.");
         }
     }
@@ -334,10 +653,8 @@ export class CodeExecutorModule {
                 continue;
             }
 
-            parsedSpecs = rawValue
-                .split(",")
-                .map((chunk) => chunk.trim())
-                .filter(Boolean)
+            disableInputs = false;
+            const specsOnLine = splitTopLevelCommas(rawValue)
                 .map((chunk) => {
                     const eqIndex = chunk.indexOf("=");
                     if (eqIndex < 0) {
@@ -345,10 +662,13 @@ export class CodeExecutorModule {
                     }
 
                     const key = this.toSafeInputKey(chunk.slice(0, eqIndex).trim());
-                    const defaultValue = chunk.slice(eqIndex + 1).trim();
+                    const rawDefault = chunk.slice(eqIndex + 1).trim();
+                    const defaultValue = stripMatchingQuotes(rawDefault);
                     return { key, defaultValue };
                 })
                 .filter((spec) => spec.key.length > 0);
+
+            parsedSpecs.push(...specsOnLine);
         }
 
         return {
@@ -419,6 +739,8 @@ export class CodeExecutorModule {
         const lines = selection.split("\n");
         const orderedKeys: string[] = [];
         const valueByKey = new Map<string, string>();
+        const preservedLines: string[] = [];
+        let matchedConstCount = 0;
 
         const pushEntry = (key: string, value: string): void => {
             if (!key) {
@@ -437,57 +759,71 @@ export class CodeExecutorModule {
             }
         };
 
+        const constLineRe = /^const\s+([A-Za-z_$][\w$]*)(?:\s*:[^=;]+)?(?:\s*=\s*([^;\n]+))?\s*;?$/;
+
         for (const rawLine of lines) {
             const line = rawLine.trim();
             if (!line) {
+                preservedLines.push(rawLine);
                 continue;
             }
 
-            const inputsDirective = line.match(/@inputs\s*:\s*(.+)$/i);
+            const inputsDirective = line.match(/^\/\/\s*@inputs\s*:\s*(.+)$/i);
             if (inputsDirective) {
                 const body = (inputsDirective[1] ?? "").trim();
                 if (body.toLowerCase() === "none") {
                     continue;
                 }
 
-                body
-                    .split(",")
-                    .map((chunk) => chunk.trim())
-                    .filter(Boolean)
-                    .forEach((chunk) => {
-                        const eqIndex = chunk.indexOf("=");
-                        if (eqIndex < 0) {
-                            const key = this.toSafeInputKey(chunk);
-                            pushEntry(key, "");
-                            return;
-                        }
+                splitTopLevelCommas(body).forEach((chunk) => {
+                    const eqIndex = chunk.indexOf("=");
+                    if (eqIndex < 0) {
+                        const key = this.toSafeInputKey(chunk);
+                        pushEntry(key, "");
+                        return;
+                    }
 
-                        const key = this.toSafeInputKey(chunk.slice(0, eqIndex));
-                        const value = chunk.slice(eqIndex + 1).trim();
-                        pushEntry(key, value);
-                    });
+                    const key = this.toSafeInputKey(chunk.slice(0, eqIndex));
+                    const value = stripMatchingQuotes(chunk.slice(eqIndex + 1).trim());
+                    pushEntry(key, value);
+                });
+                continue;
             }
 
-            const constRegex = /const\s+([A-Za-z_$][\w$]*)(?:\s*:[^=;]+)?(?:\s*=\s*([^;\n]+))?/g;
-            let match: RegExpExecArray | null = constRegex.exec(line);
-            while (match) {
-                const key = this.toSafeInputKey(match[1] ?? "");
-                const rawDefault = (match[2] ?? "").trim();
-                const value = rawDefault.replace(/^['"]|['"]$/g, "");
-                pushEntry(key, value);
-                match = constRegex.exec(line);
+            const constMatch = line.match(constLineRe);
+            if (constMatch) {
+                const key = this.toSafeInputKey(constMatch[1] ?? "");
+                if (key) {
+                    const rawDefault = (constMatch[2] ?? "").trim();
+                    const isQuoted =
+                        rawDefault.length >= 2 &&
+                        ((rawDefault.startsWith('"') && rawDefault.endsWith('"')) ||
+                            (rawDefault.startsWith("'") && rawDefault.endsWith("'")));
+                    const value = isQuoted ? stripMatchingQuotes(rawDefault) : rawDefault;
+                    pushEntry(key, value);
+                    matchedConstCount++;
+                    continue;
+                }
             }
+
+            preservedLines.push(rawLine);
         }
 
-        if (orderedKeys.length === 0) {
+        if (matchedConstCount === 0 || orderedKeys.length === 0) {
             return null;
         }
 
         const merged = orderedKeys.map((key) => {
             const value = valueByKey.get(key) ?? "";
-            return value ? `${key}=${value}` : key;
+            const formatted = formatInputDefaultForDirective(value);
+            return formatted ? `${key}=${formatted}` : key;
         });
 
-        return `// @inputs: ${merged.join(", ")}`;
+        const directive = `// @inputs: ${merged.join(", ")}`;
+        if (preservedLines.length === 0) {
+            return directive;
+        }
+
+        return [directive, ...preservedLines].join("\n");
     }
 }

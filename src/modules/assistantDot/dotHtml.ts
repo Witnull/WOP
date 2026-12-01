@@ -62,6 +62,7 @@ export function buildFloatingDotHtml(bridgeBaseUrl: string, token: string): stri
     align-items: center;
     justify-content: center;
     cursor: pointer;
+    touch-action: none;
     transition: transform 0.15s ease, box-shadow 0.2s ease;
   }
   .dot-shell:hover {
@@ -306,8 +307,13 @@ export function buildFloatingDotHtml(bridgeBaseUrl: string, token: string): stri
     text-align: left;
     color: var(--text);
     width: 100%;
+    outline: none;
   }
   .job-item:hover {
+    background: rgba(255, 255, 255, 0.1);
+  }
+  .job-item:focus-visible {
+    border-color: var(--accent);
     background: rgba(255, 255, 255, 0.1);
   }
   .job-main {
@@ -325,6 +331,9 @@ export function buildFloatingDotHtml(bridgeBaseUrl: string, token: string): stri
     font-size: 10px;
     color: var(--muted);
     margin-top: 2px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .job-status {
     font-size: 10px;
@@ -425,8 +434,16 @@ export function buildFloatingDotHtml(bridgeBaseUrl: string, token: string): stri
   let snapshot = null;
   let view = "collapsed"; // "collapsed" | "menu" | "panel"
   let activeModeId = null;
-  let listFilter = "session"; // "session" | "all"
+  const listFilterByMode = Object.create(null);
   let expandedAt = 0;
+
+  let renderedView = null;
+  let renderedModeId = null;
+  let panelRefs = null;
+
+  function getModeFilter(modeId) {
+    return listFilterByMode[modeId] || "session";
+  }
 
   async function post(path, body) {
     try {
@@ -443,7 +460,9 @@ export function buildFloatingDotHtml(bridgeBaseUrl: string, token: string): stri
 
   function formatTime(ts) {
     try {
-      return new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      const d = new Date(ts);
+      if (Number.isNaN(d.getTime())) return "";
+      return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
     } catch (_) {
       return "";
     }
@@ -456,7 +475,9 @@ export function buildFloatingDotHtml(bridgeBaseUrl: string, token: string): stri
     document.documentElement.style.setProperty("--surface-alpha", String(opacity));
 
     const act = snapshot.activity;
-    const pct = act.state === "ready" ? 100 : Math.max(0, Math.min(100, act.progress || 0));
+    const pct = act.state === "ready" || act.state === "error"
+      ? 100
+      : Math.max(0, Math.min(100, act.progress || 0));
     const offset = CIRCUMFERENCE * (1 - pct / 100);
     ringEl.style.strokeDashoffset = String(act.state === "idle" ? CIRCUMFERENCE : offset);
 
@@ -478,17 +499,25 @@ export function buildFloatingDotHtml(bridgeBaseUrl: string, token: string): stri
     }
   }
 
-  function setView(nextView, modeId) {
-    view = nextView;
-    activeModeId = modeId || null;
+  function collapseLocal() {
+    view = "collapsed";
+    activeModeId = null;
+    renderedView = null;
+    renderedModeId = null;
+    panelRefs = null;
+    cardEl.classList.remove("is-open");
+    dotEl.style.display = "flex";
+  }
 
-    if (view === "collapsed") {
-      cardEl.classList.remove("is-open");
-      dotEl.style.display = "flex";
+  function setView(nextView, modeId) {
+    if (nextView === "collapsed") {
+      collapseLocal();
       post("/ui/expand", { expanded: false });
       return;
     }
 
+    view = nextView;
+    activeModeId = modeId || null;
     expandedAt = Date.now();
     dotEl.style.display = "none";
     cardEl.classList.add("is-open");
@@ -496,18 +525,148 @@ export function buildFloatingDotHtml(bridgeBaseUrl: string, token: string): stri
     renderCard();
   }
 
+  function patchPanelList(mode) {
+    if (!panelRefs || !snapshot) return;
+    const prevScrollTop = panelRefs.listEl.scrollTop;
+    const currentFilter = getModeFilter(mode.id);
+    const allItems = snapshot.itemsByMode[mode.id] || [];
+    const sessionItems = allItems.filter((it) => it.isSession !== false);
+    const historyItems = allItems.filter((it) => it.status === "ready");
+
+    panelRefs.sessionTab.textContent = "Session (" + sessionItems.length + ")";
+    panelRefs.sessionTab.classList.toggle("is-active", currentFilter === "session");
+
+    panelRefs.allTab.textContent = "All history (" + historyItems.length + ")";
+    panelRefs.allTab.classList.toggle("is-active", currentFilter === "all");
+
+    const listEl = panelRefs.listEl;
+    listEl.replaceChildren();
+    const items = currentFilter === "all" ? historyItems : sessionItems;
+
+    if (items.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "empty-state";
+      empty.textContent =
+        currentFilter === "all"
+          ? (mode.emptyHistoryText || "No saved history yet.")
+          : (mode.emptyListText || "No recent items in this session.");
+      listEl.appendChild(empty);
+    } else {
+      items.forEach((item) => {
+        const row = document.createElement("div");
+        row.className = "job-item";
+        row.setAttribute("role", "button");
+        row.tabIndex = 0;
+        if (item.errorMessage) {
+          row.title = item.errorMessage;
+        }
+
+        const main = document.createElement("div");
+        main.className = "job-main";
+
+        const title = document.createElement("div");
+        title.className = "job-title";
+        title.textContent = item.title;
+        main.appendChild(title);
+
+        const meta = document.createElement("div");
+        meta.className = "job-meta";
+        const metaParts = [];
+        if (item.subtitle) metaParts.push(item.subtitle);
+        if (item.status === "error" && item.errorMessage) metaParts.push(item.errorMessage);
+        const timeStr = formatTime(item.timestamp);
+        if (timeStr) metaParts.push(timeStr);
+        meta.textContent = metaParts.join(" • ");
+        main.appendChild(meta);
+
+        const status = document.createElement("span");
+        status.className = "job-status" + (item.status === "ready" ? " is-ready" : item.status === "error" ? " is-error" : "");
+        status.textContent = item.status === "ready"
+          ? "Ready"
+          : item.status === "error"
+            ? "Error"
+            : item.status === "queued"
+              ? "Queued"
+              : Math.round(item.progress) + "%";
+
+        row.appendChild(main);
+        const rightWrap = document.createElement("div");
+        rightWrap.className = "job-actions";
+        if (item.status === "error" && mode.hasRetry) {
+          const retryBtn = document.createElement("button");
+          retryBtn.type = "button";
+          retryBtn.className = "job-retry-btn";
+          retryBtn.textContent = "Retry";
+          retryBtn.addEventListener("click", (evt) => {
+            evt.stopPropagation();
+            setView("collapsed");
+            post("/mode/retry", { modeId: mode.id, itemId: item.id });
+          });
+          retryBtn.addEventListener("keydown", (evt) => {
+            evt.stopPropagation();
+          });
+          rightWrap.appendChild(retryBtn);
+        }
+        rightWrap.appendChild(status);
+        row.appendChild(rightWrap);
+
+        const openItem = () => {
+          setView("collapsed");
+          post("/mode/item", { modeId: mode.id, itemId: item.id });
+        };
+        row.addEventListener("click", openItem);
+        row.addEventListener("keydown", (evt) => {
+          if (evt.key === "Enter" || evt.key === " ") {
+            evt.preventDefault();
+            openItem();
+          }
+        });
+        listEl.appendChild(row);
+      });
+    }
+
+    listEl.scrollTop = prevScrollTop;
+  }
+
   function renderCard() {
-    if (!snapshot) return;
-    cardBodyEl.replaceChildren();
+    if (!snapshot) {
+      if (renderedView !== "loading") {
+        renderedView = "loading";
+        renderedModeId = null;
+        panelRefs = null;
+        backBtn.style.display = "none";
+        cardTitleEl.textContent = "WOP Assistant";
+        cardBodyEl.replaceChildren();
+        const loading = document.createElement("div");
+        loading.className = "empty-state";
+        loading.textContent = "Loading…";
+        cardBodyEl.appendChild(loading);
+      }
+      return;
+    }
 
     if (view === "menu") {
+      renderedView = "menu";
+      renderedModeId = null;
+      panelRefs = null;
+      cardBodyEl.replaceChildren();
       backBtn.style.display = "none";
       cardTitleEl.textContent = "WOP Assistant";
+
+      if (!snapshot.modes || snapshot.modes.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "empty-state";
+        empty.textContent = "No assistant modes are enabled.";
+        cardBodyEl.appendChild(empty);
+        return;
+      }
+
       const grid = document.createElement("div");
       grid.className = "mode-grid";
 
       snapshot.modes.forEach((mode) => {
         const btn = document.createElement("button");
+        btn.type = "button";
         btn.className = "mode-btn";
 
         const icon = document.createElement("div");
@@ -519,12 +678,10 @@ export function buildFloatingDotHtml(bridgeBaseUrl: string, token: string): stri
         label.textContent = mode.label;
         btn.appendChild(label);
 
-        const items = snapshot.itemsByMode[mode.id] || [];
-        const readyCount = items.filter((it) => it.status === "ready").length;
-        if (readyCount > 0) {
+        if (mode.unreadCount > 0) {
           const pill = document.createElement("span");
           pill.className = "mode-btn-pill";
-          pill.textContent = String(readyCount);
+          pill.textContent = String(mode.unreadCount);
           btn.appendChild(pill);
         }
 
@@ -553,164 +710,160 @@ export function buildFloatingDotHtml(bridgeBaseUrl: string, token: string): stri
       backBtn.style.display = "inline-flex";
       cardTitleEl.textContent = mode.label;
 
-      const form = document.createElement("form");
-      form.className = "panel-form";
+      if (renderedView !== "panel" || renderedModeId !== mode.id || !panelRefs) {
+        cardBodyEl.replaceChildren();
 
-      const input = document.createElement("input");
-      input.className = "panel-input";
-      input.type = "text";
-      input.placeholder = mode.inputPlaceholder || "Enter input...";
-      form.appendChild(input);
+        const form = document.createElement("form");
+        form.className = "panel-form";
 
-      const submitBtn = document.createElement("button");
-      submitBtn.className = "panel-submit";
-      submitBtn.type = "submit";
-      submitBtn.textContent = mode.submitLabel || "Run";
-      form.appendChild(submitBtn);
+        const input = document.createElement("input");
+        input.className = "panel-input";
+        input.type = "text";
+        input.placeholder = mode.inputPlaceholder || "Enter input...";
+        form.appendChild(input);
 
-      form.addEventListener("submit", (evt) => {
-        evt.preventDefault();
-        const value = input.value.trim();
-        if (!value) return;
-        input.value = "";
-        // Zero waiting: collapse immediately on submit.
-        setView("collapsed");
-        post("/mode/submit", { modeId: mode.id, value });
-      });
+        const submitBtn = document.createElement("button");
+        submitBtn.className = "panel-submit";
+        submitBtn.type = "submit";
+        submitBtn.textContent = mode.submitLabel || "Run";
+        form.appendChild(submitBtn);
 
-      cardBodyEl.appendChild(form);
-      setTimeout(() => input.focus(), 30);
-
-      const allItems = snapshot.itemsByMode[mode.id] || [];
-      const sessionItems = allItems.filter((it) => it.isSession !== false);
-      const historyItems = allItems.filter((it) => it.status === "ready");
-
-      // Show Session / All history switcher so users can view current session OR all saved transcripts.
-      const filterBar = document.createElement("div");
-      filterBar.className = "list-filter-bar";
-
-      const sessionTab = document.createElement("button");
-      sessionTab.type = "button";
-      sessionTab.className = "list-filter-btn" + (listFilter === "session" ? " is-active" : "");
-      sessionTab.textContent = "Session (" + sessionItems.length + ")";
-      sessionTab.addEventListener("click", () => {
-        listFilter = "session";
-        renderCard();
-      });
-
-      const allTab = document.createElement("button");
-      allTab.type = "button";
-      allTab.className = "list-filter-btn" + (listFilter === "all" ? " is-active" : "");
-      allTab.textContent = "All history (" + historyItems.length + ")";
-      allTab.addEventListener("click", () => {
-        listFilter = "all";
-        renderCard();
-      });
-
-      filterBar.appendChild(sessionTab);
-      filterBar.appendChild(allTab);
-      cardBodyEl.appendChild(filterBar);
-
-      const listEl = document.createElement("div");
-      listEl.className = "job-list";
-      const items = listFilter === "all" ? historyItems : sessionItems;
-
-      if (items.length === 0) {
-        const empty = document.createElement("div");
-        empty.className = "empty-state";
-        empty.textContent =
-          listFilter === "all"
-            ? "No saved transcripts in cache yet."
-            : (mode.emptyListText || "No recent items in this session.");
-        listEl.appendChild(empty);
-      } else {
-        items.forEach((item) => {
-          const row = document.createElement("button");
-          row.className = "job-item";
-
-          const main = document.createElement("div");
-          main.className = "job-main";
-
-          const title = document.createElement("div");
-          title.className = "job-title";
-          title.textContent = item.title;
-          main.appendChild(title);
-
-          const meta = document.createElement("div");
-          meta.className = "job-meta";
-          meta.textContent = (item.subtitle ? item.subtitle + " • " : "") + formatTime(item.timestamp);
-          main.appendChild(meta);
-
-          const status = document.createElement("span");
-          status.className = "job-status" + (item.status === "ready" ? " is-ready" : item.status === "error" ? " is-error" : "");
-          status.textContent = item.status === "ready"
-            ? "Ready"
-            : item.status === "error"
-              ? "Error"
-              : item.status === "queued"
-                ? "Queued"
-                : Math.round(item.progress) + "%";
-
-          row.appendChild(main);
-          const rightWrap = document.createElement("div");
-          rightWrap.className = "job-actions";
-          if (item.status === "error") {
-            const retryBtn = document.createElement("button");
-            retryBtn.type = "button";
-            retryBtn.className = "job-retry-btn";
-            retryBtn.textContent = "Retry";
-            retryBtn.addEventListener("click", (evt) => {
-              evt.stopPropagation();
-              setView("collapsed");
-              post("/mode/retry", { modeId: mode.id, itemId: item.id });
-            });
-            rightWrap.appendChild(retryBtn);
-          }
-          rightWrap.appendChild(status);
-          row.appendChild(rightWrap);
-          row.addEventListener("click", () => {
-            setView("collapsed");
-            post("/mode/item", { modeId: mode.id, itemId: item.id });
-          });
-          listEl.appendChild(row);
+        form.addEventListener("submit", (evt) => {
+          evt.preventDefault();
+          const value = input.value.trim();
+          if (!value) return;
+          input.value = "";
+          // Zero waiting: collapse immediately on submit.
+          setView("collapsed");
+          post("/mode/submit", { modeId: mode.id, value });
         });
+
+        cardBodyEl.appendChild(form);
+        setTimeout(() => input.focus(), 30);
+
+        const filterBar = document.createElement("div");
+        filterBar.className = "list-filter-bar";
+
+        const sessionTab = document.createElement("button");
+        sessionTab.type = "button";
+        sessionTab.className = "list-filter-btn";
+        sessionTab.addEventListener("click", () => {
+          listFilterByMode[mode.id] = "session";
+          patchPanelList(mode);
+        });
+
+        const allTab = document.createElement("button");
+        allTab.type = "button";
+        allTab.className = "list-filter-btn";
+        allTab.addEventListener("click", () => {
+          listFilterByMode[mode.id] = "all";
+          patchPanelList(mode);
+        });
+
+        filterBar.appendChild(sessionTab);
+        filterBar.appendChild(allTab);
+        cardBodyEl.appendChild(filterBar);
+
+        const listEl = document.createElement("div");
+        listEl.className = "job-list";
+        cardBodyEl.appendChild(listEl);
+
+        renderedView = "panel";
+        renderedModeId = mode.id;
+        panelRefs = {
+          modeId: mode.id,
+          input,
+          submitBtn,
+          sessionTab,
+          allTab,
+          listEl,
+        };
+      } else {
+        panelRefs.input.placeholder = mode.inputPlaceholder || "Enter input...";
+        panelRefs.submitBtn.textContent = mode.submitLabel || "Run";
       }
 
-      cardBodyEl.appendChild(listEl);
+      patchPanelList(mode);
     }
   }
 
-  // Dragging the dot without triggering a click
+  // Smooth Pointer Events dragging with rAF throttling and absolute screen coordinates
   let dragging = false;
   let moved = false;
+  let activePointerId = null;
   let dragStartScreenX = 0;
   let dragStartScreenY = 0;
+  let grabOffsetX = 0;
+  let grabOffsetY = 0;
+  let pendingDragPos = null;
+  let dragRafId = null;
 
-  dotEl.addEventListener("mousedown", (e) => {
+  function flushDrag() {
+    dragRafId = null;
+    if (!pendingDragPos) return;
+    const pos = pendingDragPos;
+    pendingDragPos = null;
+    post("/ui/drag", pos);
+  }
+
+  function endDrag(shouldPersist) {
+    if (!dragging) return;
+    const wasMoved = moved;
+    dragging = false;
+    if (activePointerId !== null) {
+      try {
+        if (dotEl.hasPointerCapture && dotEl.hasPointerCapture(activePointerId)) {
+          dotEl.releasePointerCapture(activePointerId);
+        }
+      } catch (_) {}
+      activePointerId = null;
+    }
+    if (dragRafId !== null) {
+      cancelAnimationFrame(dragRafId);
+      flushDrag();
+    }
+    if (shouldPersist && wasMoved) {
+      post("/ui/drag-end", {});
+    }
+  }
+
+  dotEl.addEventListener("pointerdown", (e) => {
     if (e.button !== 0) return;
     dragging = true;
     moved = false;
+    activePointerId = e.pointerId;
     dragStartScreenX = e.screenX;
     dragStartScreenY = e.screenY;
+    grabOffsetX = e.screenX - window.screenX;
+    grabOffsetY = e.screenY - window.screenY;
+    try {
+      dotEl.setPointerCapture(e.pointerId);
+    } catch (_) {}
   });
 
-  window.addEventListener("mousemove", (e) => {
-    if (!dragging) return;
-    const dx = e.screenX - dragStartScreenX;
-    const dy = e.screenY - dragStartScreenY;
-    if (!moved && Math.hypot(dx, dy) < 4) return;
-    moved = true;
-    dragStartScreenX = e.screenX;
-    dragStartScreenY = e.screenY;
-    post("/ui/drag", { dx, dy });
-  });
-
-  window.addEventListener("mouseup", () => {
-    if (!dragging) return;
-    dragging = false;
-    if (moved) {
-      post("/ui/drag-end", {});
+  dotEl.addEventListener("pointermove", (e) => {
+    if (!dragging || e.pointerId !== activePointerId) return;
+    if (!moved && Math.hypot(e.screenX - dragStartScreenX, e.screenY - dragStartScreenY) < 4) {
+      return;
     }
+    moved = true;
+    pendingDragPos = {
+      x: Math.round(e.screenX - grabOffsetX),
+      y: Math.round(e.screenY - grabOffsetY),
+    };
+    if (dragRafId === null) {
+      dragRafId = requestAnimationFrame(flushDrag);
+    }
+  });
+
+  dotEl.addEventListener("pointerup", (e) => {
+    if (e.pointerId !== activePointerId) return;
+    endDrag(true);
+  });
+
+  dotEl.addEventListener("pointercancel", (e) => {
+    if (e.pointerId !== activePointerId) return;
+    endDrag(true);
   });
 
   dotEl.addEventListener("click", () => {
@@ -730,35 +883,92 @@ export function buildFloatingDotHtml(bridgeBaseUrl: string, token: string): stri
     }
   });
 
-  // Auto-collapse the expanded floating menu when clicking anywhere outside the window.
+  // Reset drag state and auto-collapse the expanded floating menu when clicking outside the window.
   window.addEventListener("blur", () => {
+    if (dragging) {
+      endDrag(true);
+      moved = false;
+    }
     if (view !== "collapsed" && Date.now() - expandedAt > 180) {
       setView("collapsed");
     }
   });
 
+  let eventSource = null;
+  let reconnectTimer = null;
+  let reconnectDelay = 1000;
+  let unloading = false;
+  const MAX_RECONNECT_DELAY = 30000;
+
   function connectEvents() {
+    if (unloading) return;
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (eventSource) {
+      try { eventSource.close(); } catch (_) {}
+    }
+
     const es = new EventSource(BASE + "/events?token=" + encodeURIComponent(TOKEN));
+    eventSource = es;
+
+    es.onopen = () => {
+      reconnectDelay = 1000;
+    };
+
     es.onmessage = (evt) => {
       try {
         snapshot = JSON.parse(evt.data);
         applyActivity();
+        if (snapshot && snapshot.isExpanded === false && view !== "collapsed" && Date.now() - expandedAt > 500) {
+          collapseLocal();
+          return;
+        }
         if (view !== "collapsed") {
           renderCard();
         }
       } catch (_) {}
     };
+
+    es.addEventListener("collapse", () => {
+      if (view !== "collapsed") {
+        collapseLocal();
+      }
+    });
+
     es.onerror = () => {
-      es.close();
-      setTimeout(connectEvents, 1500);
+      if (eventSource === es) {
+        eventSource = null;
+      }
+      try { es.close(); } catch (_) {}
+      if (unloading) return;
+      const delay = reconnectDelay;
+      reconnectDelay = Math.min(MAX_RECONNECT_DELAY, reconnectDelay * 2);
+      reconnectTimer = setTimeout(connectEvents, delay);
     };
   }
+
+  window.addEventListener("beforeunload", () => {
+    unloading = true;
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (eventSource) {
+      try { eventSource.close(); } catch (_) {}
+      eventSource = null;
+    }
+  });
 
   fetch(BASE + "/state?token=" + encodeURIComponent(TOKEN))
     .then((r) => r.json())
     .then((data) => {
       snapshot = data;
       applyActivity();
+      if (view !== "collapsed") {
+        renderCard();
+      }
     })
     .catch(() => {});
 

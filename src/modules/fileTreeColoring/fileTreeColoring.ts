@@ -1,4 +1,4 @@
-import { App, TFile, TFolder, normalizePath as obsidianNormalizePath } from "obsidian";
+import { App, TAbstractFile, TFile, TFolder, normalizePath as obsidianNormalizePath } from "obsidian";
 import type { FileTreeColorSettings } from "./settings";
 
 interface FileTreeColoringPluginApi {
@@ -201,10 +201,15 @@ export function generateRandomFolderColor(): string {
 }
 
 export class FileTreeColoringModule {
+    private destroyed = false;
     private observer: MutationObserver | null = null;
+    private observedContainers = new WeakSet<HTMLElement>();
     private scheduled = false;
+    private applyRafId: number | null = null;
+    private needsFullApply = false;
     private readonly pendingAddedNodes = new Set<HTMLElement>();
     private pendingInitSave = false;
+    private initSaveTimer: number | null = null;
 
     private readonly folderColorCache = new Map<string, string>();
     private readonly textColorCache = new Map<string, string>();
@@ -213,20 +218,38 @@ export class FileTreeColoringModule {
 
     register(): void {
         this.plugin.app.workspace.onLayoutReady(() => {
-            this.initializeMissingTopLevelColors();
+            if (this.destroyed) {
+                return;
+            }
+            if (this.plugin.settings.fileTreeColoring.enabled) {
+                this.initializeMissingTopLevelColors();
+            }
             this.refresh();
         });
+
         this.plugin.registerEvent(
             this.plugin.app.workspace.on("layout-change", () => {
-                if (this.plugin.settings.fileTreeColoring.enabled) {
+                if (!this.destroyed && this.plugin.settings.fileTreeColoring.enabled) {
                     this.startObserver();
-                    this.scheduleApply();
+                    this.scheduleApply(true);
                 }
+            }),
+        );
+
+        this.plugin.registerEvent(
+            this.plugin.app.vault.on("rename", (file, oldPath) => {
+                this.handleVaultRename(file, oldPath);
             }),
         );
     }
 
     destroy(): void {
+        this.destroyed = true;
+        if (this.initSaveTimer !== null) {
+            window.clearTimeout(this.initSaveTimer);
+            this.initSaveTimer = null;
+        }
+        this.pendingInitSave = false;
         this.stopObserver();
         this.clearStyles();
         this.folderColorCache.clear();
@@ -234,6 +257,9 @@ export class FileTreeColoringModule {
     }
 
     refresh(): void {
+        if (this.destroyed) {
+            return;
+        }
         this.stopObserver();
         this.folderColorCache.clear();
         this.textColorCache.clear();
@@ -245,6 +271,22 @@ export class FileTreeColoringModule {
 
         this.applyToVisibleItems();
         this.startObserver();
+    }
+
+    reapplyStyles(): void {
+        if (this.destroyed) {
+            return;
+        }
+        this.folderColorCache.clear();
+        this.textColorCache.clear();
+
+        if (!this.plugin.settings.fileTreeColoring.enabled) {
+            this.clearStyles();
+            return;
+        }
+
+        this.startObserver();
+        this.scheduleApply(true);
     }
 
     initializeMissingTopLevelColors(): void {
@@ -285,8 +327,66 @@ export class FileTreeColoringModule {
         return this.getTextColor(folderPath);
     }
 
+    private handleVaultRename(file: TAbstractFile, oldPath: string): void {
+        if (this.destroyed) {
+            return;
+        }
+        if (file instanceof TFolder) {
+            const oldKey = normalizePath(oldPath);
+            const newKey = normalizePath(file.path);
+            const isTopLevelRename =
+                Boolean(oldKey) &&
+                Boolean(newKey) &&
+                oldKey !== newKey &&
+                !oldKey.includes("/") &&
+                !newKey.includes("/");
+
+            if (isTopLevelRename) {
+                const cfg = this.plugin.settings.fileTreeColoring;
+                let migrated = false;
+
+                if (Object.prototype.hasOwnProperty.call(cfg.folderColors, oldKey)) {
+                    const oldColor = cfg.folderColors[oldKey];
+                    if (!cfg.folderColors[newKey] && oldColor !== undefined) {
+                        cfg.folderColors[newKey] = oldColor;
+                    }
+                    delete cfg.folderColors[oldKey];
+                    migrated = true;
+                }
+
+                if (Object.prototype.hasOwnProperty.call(cfg.folderTextColors, oldKey)) {
+                    const oldTextColor = cfg.folderTextColors[oldKey];
+                    if (!cfg.folderTextColors[newKey] && oldTextColor !== undefined) {
+                        cfg.folderTextColors[newKey] = oldTextColor;
+                    }
+                    delete cfg.folderTextColors[oldKey];
+                    migrated = true;
+                }
+
+                if (Object.prototype.hasOwnProperty.call(cfg.folderSeeds, oldKey)) {
+                    const oldSeed = cfg.folderSeeds[oldKey];
+                    if (!cfg.folderSeeds[newKey] && oldSeed !== undefined) {
+                        cfg.folderSeeds[newKey] = oldSeed;
+                    }
+                    delete cfg.folderSeeds[oldKey];
+                    migrated = true;
+                }
+
+                if (migrated) {
+                    this.scheduleInitSave();
+                }
+            }
+
+            this.folderColorCache.clear();
+            this.textColorCache.clear();
+            if (this.plugin.settings.fileTreeColoring.enabled) {
+                this.scheduleApply(true);
+            }
+        }
+    }
+
     private startObserver(): void {
-        if (this.observer) {
+        if (this.destroyed || !this.plugin.settings.fileTreeColoring.enabled) {
             return;
         }
 
@@ -295,45 +395,80 @@ export class FileTreeColoringModule {
             return;
         }
 
-        this.observer = new MutationObserver((mutations) => {
-            let found = false;
-            for (const m of mutations) {
-                for (let i = 0; i < m.addedNodes.length; i += 1) {
-                    const node = m.addedNodes[i];
-                    if (node instanceof HTMLElement) {
-                        this.pendingAddedNodes.add(node);
-                        found = true;
+        if (!this.observer) {
+            this.observer = new MutationObserver((mutations) => {
+                let found = false;
+                for (const m of mutations) {
+                    if (m.type === "attributes") {
+                        if (m.target instanceof HTMLElement) {
+                            this.pendingAddedNodes.add(m.target);
+                            found = true;
+                        }
+                        continue;
+                    }
+                    for (let i = 0; i < m.addedNodes.length; i += 1) {
+                        const node = m.addedNodes[i];
+                        if (node instanceof HTMLElement) {
+                            this.pendingAddedNodes.add(node);
+                            found = true;
+                        }
                     }
                 }
-            }
-            if (found) {
-                this.scheduleApply();
-            }
-        });
+                if (found) {
+                    this.scheduleApply(false);
+                }
+            });
+        }
 
         containers.forEach((container) => {
-            this.observer?.observe(container, {
-                childList: true,
-                subtree: true,
-            });
+            if (!this.observedContainers.has(container)) {
+                this.observer?.observe(container, {
+                    childList: true,
+                    subtree: true,
+                    attributes: true,
+                    attributeFilter: ["data-path"],
+                });
+                this.observedContainers.add(container);
+            }
         });
     }
 
     private stopObserver(): void {
         this.observer?.disconnect();
         this.observer = null;
+        this.observedContainers = new WeakSet<HTMLElement>();
+        if (this.applyRafId !== null) {
+            window.cancelAnimationFrame(this.applyRafId);
+            this.applyRafId = null;
+        }
         this.scheduled = false;
+        this.needsFullApply = false;
         this.pendingAddedNodes.clear();
     }
 
-    private scheduleApply(): void {
+    private scheduleApply(fullApply = false): void {
+        if (this.destroyed || !this.plugin.settings.fileTreeColoring.enabled) {
+            return;
+        }
+        if (fullApply) {
+            this.needsFullApply = true;
+        }
         if (this.scheduled) {
             return;
         }
         this.scheduled = true;
-        window.requestAnimationFrame(() => {
+        this.applyRafId = window.requestAnimationFrame(() => {
+            this.applyRafId = null;
             this.scheduled = false;
-            if (this.pendingAddedNodes.size > 0) {
+            if (this.destroyed || !this.plugin.settings.fileTreeColoring.enabled) {
+                return;
+            }
+            const shouldFullApply = this.needsFullApply;
+            this.needsFullApply = false;
+            if (shouldFullApply) {
+                this.pendingAddedNodes.clear();
+                this.applyToVisibleItems();
+            } else if (this.pendingAddedNodes.size > 0) {
                 const roots = Array.from(this.pendingAddedNodes);
                 this.pendingAddedNodes.clear();
                 for (const root of roots) {
@@ -386,6 +521,9 @@ export class FileTreeColoringModule {
         }
 
         if (abstractFile instanceof TFolder) {
+            if (abstractFile.isRoot()) {
+                return;
+            }
             this.applyFolderStyle(item, abstractFile.path);
             return;
         }
@@ -518,12 +656,16 @@ export class FileTreeColoringModule {
     }
 
     private scheduleInitSave(): void {
-        if (this.pendingInitSave) {
+        if (this.destroyed || this.pendingInitSave) {
             return;
         }
         this.pendingInitSave = true;
-        window.setTimeout(() => {
+        this.initSaveTimer = window.setTimeout(() => {
+            this.initSaveTimer = null;
             this.pendingInitSave = false;
+            if (this.destroyed) {
+                return;
+            }
             void this.plugin.saveSettings();
         }, 400);
     }

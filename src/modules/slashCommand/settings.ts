@@ -41,7 +41,36 @@ interface SlashSeedData {
 }
 
 const seed = slashSeedData as SlashSeedData;
-const FALLBACK_TRIGGERS = [">", "@", ":", ";", "+", "~", "$"];
+const FALLBACK_TRIGGERS = [
+    ">",
+    "@",
+    ":",
+    ";",
+    "+",
+    "~",
+    "$",
+    "%",
+    "^",
+    "&",
+    "?",
+    "=",
+    "|",
+    "\\",
+    "<",
+    "!",
+    "#",
+    "*",
+    "-",
+    ".",
+];
+
+function firstCodePoint(value: string | undefined, fallback: string): string {
+    const trimmed = (value ?? "").trim();
+    if (!trimmed) {
+        return fallback;
+    }
+    return Array.from(trimmed)[0] ?? fallback;
+}
 
 function toSafeId(value: string, fallback: string): string {
     const id = value.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
@@ -69,7 +98,7 @@ export const DEFAULT_SLASH_SETTINGS: SlashModuleSettings = {
     triggerGroups: [
         {
             id: "slash",
-            trigger: seed.hotKey?.slice(0, 1) || "/",
+            trigger: firstCodePoint(seed.hotKey, "/"),
             enabled: true,
             commands: buildDefaultSlashCommands(seed),
         },
@@ -82,7 +111,7 @@ export function normalizeSlashSettings(data: Partial<SlashModuleSettings> | null
         enabled: data?.enabled ?? DEFAULT_SLASH_SETTINGS.enabled,
         triggerGroups: sourceGroups.map((group, groupIndex) => ({
             id: group.id || `group-${groupIndex + 1}`,
-            trigger: (group.trigger ?? "/").slice(0, 1) || "/",
+            trigger: firstCodePoint(group.trigger, "/"),
             enabled: group.enabled ?? true,
             commands: (group.commands ?? []).map((command, commandIndex) => ({
                 id: command.id || `cmd-${groupIndex + 1}-${commandIndex + 1}`,
@@ -135,8 +164,11 @@ export class SlashModuleSettingsRenderer {
                     const usedTriggers = new Set(
                         this.plugin.settings.slash.triggerGroups.map((g) => g.trigger),
                     );
-                    const nextTrigger =
-                        FALLBACK_TRIGGERS.find((ch) => !usedTriggers.has(ch)) ?? ">";
+                    const nextTrigger = FALLBACK_TRIGGERS.find((ch) => !usedTriggers.has(ch));
+                    if (!nextTrigger) {
+                        new Notice("All default fallback triggers are already in use. Edit or remove an existing group first.");
+                        return;
+                    }
                     const nextNumber = this.plugin.settings.slash.triggerGroups.length + 1;
                     const nextId = `group-${Date.now().toString(36)}-${nextNumber}`;
                     this.plugin.settings.slash.triggerGroups.push({
@@ -210,15 +242,26 @@ export class SlashModuleSettingsRenderer {
             .setName("Trigger")
             .setDesc("One character that opens this command list.")
             .addText((text) => {
+                let renderedTrigger = group.trigger;
                 text.inputEl.addClass("wop-responsive-input");
                 text.setPlaceholder("/").setValue(group.trigger).onChange(async (value) => {
-                    if (!value) {
+                    if (!value.trim()) {
+                        if (value.length > 0) {
+                            text.setValue("");
+                            new Notice("Trigger cannot be whitespace.");
+                        }
                         return;
                     }
-                    const trigger = value.slice(0, 1);
-                    if (value.length > 1) {
-                        text.setValue(trigger);
+                    const chars = Array.from(value.trim());
+                    const trigger = chars[0] ?? "";
+                    if (!trigger) {
+                        return;
+                    }
+                    if (chars.length > 1) {
                         new Notice("Trigger must be exactly 1 character.");
+                    }
+                    if (value !== trigger) {
+                        text.setValue(trigger);
                     }
 
                     const isTriggerUsed = this.plugin.settings.slash.triggerGroups.some(
@@ -231,14 +274,16 @@ export class SlashModuleSettingsRenderer {
                     }
 
                     group.trigger = trigger;
-                    this.plugin.settings.slash = normalizeSlashSettings(this.plugin.settings.slash);
                     await this.plugin.saveSettings();
                 });
                 text.inputEl.addEventListener("blur", () => {
                     if (!text.getValue().trim()) {
                         text.setValue(group.trigger);
                     }
-                    refresh();
+                    if (group.trigger !== renderedTrigger) {
+                        renderedTrigger = group.trigger;
+                        refresh();
+                    }
                 });
                 return text;
             })

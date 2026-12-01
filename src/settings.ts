@@ -1,71 +1,61 @@
 import { App, Notice, PluginSettingTab, Setting } from "obsidian";
 import type MyPlugin from "./main";
+import { normalizeSettings } from "./normalizeSettings";
 
 import {
     DEFAULT_SLASH_SETTINGS,
     SlashModuleSettings,
     SlashModuleSettingsRenderer,
-    normalizeSlashSettings,
 } from "./modules/slashCommand/settings";
 import {
     DEFAULT_VARIABLE_PARSER_SETTINGS,
     VariableParserSettings,
     VariableParserSettingsRenderer,
-    normalizeVariableParserSettings,
 } from "./modules/variableParser/settings";
 import {
     DEFAULT_TEMPLATE_COMMAND_SETTINGS,
     TemplateCommandSettings,
     TemplateCommandSettingsRenderer,
-    normalizeTemplateCommandSettings,
 } from "./modules/templateCommand/settings";
 import {
     DEFAULT_MAGIC_WIKILINK_SETTINGS,
     MagicWikilinkSettings,
     MagicWikilinkSettingsRenderer,
-    normalizeMagicWikilinkSettings,
 } from "./modules/magicWikilink/settings";
 import {
     CodeExecutorSettings,
     CodeExecutorSettingsRenderer,
     DEFAULT_CODE_EXECUTOR_SETTINGS,
-    normalizeCodeExecutorSettings,
 } from "./modules/codeExecutor/settings";
 import {
     DEFAULT_FILE_TREE_COLOR_SETTINGS,
     FileTreeColorSettings,
     FileTreeColorSettingsRenderer,
-    normalizeFileTreeColorSettings,
 } from "./modules/fileTreeColoring/settings";
 import {
     autoFolderNoteAndRenameSettings,
     autoFolderNoteAndRenameSettingsRenderer,
     DEFAULT_AUTO_FOLDER_RENAME_SETTINGS,
-    normalizeAutoFolderNoteAndRenameSettings,
 } from "./modules/autoNoteFolderNRename/settings";
 import {
     AssistantDotSettings,
     AssistantDotSettingsRenderer,
     DEFAULT_ASSISTANT_DOT_SETTINGS,
-    normalizeAssistantDotSettings,
 } from "./modules/assistantDot/settings";
 import {
     DEFAULT_INSTA_NOTE_SETTINGS,
     InstaNoteSettings,
     InstaNoteSettingsRenderer,
-    normalizeInstaNoteSettings,
 } from "./modules/instaNote/settings";
 import {
     DEFAULT_TRANSCRIBE_SETTINGS,
     TranscribeSettings,
     TranscribeSettingsRenderer,
-    normalizeTranscribeSettings,
 } from "./modules/transcribe/settings";
 import {
     DEFAULT_HOMEPAGE_SETTINGS,
     HomepageSettings,
     HomepageSettingsRenderer,
-    normalizeHomepageSettings,
 } from "./modules/homepage/settings";
 
 const MODULE_SLASH = "slash";
@@ -141,10 +131,28 @@ export const DEFAULT_SETTINGS: MyPluginSettings = {
     homepage: DEFAULT_HOMEPAGE_SETTINGS,
 };
 
+const MODULE_SETTINGS_KEYS: ReadonlyArray<keyof MyPluginSettings> = [
+    "slash",
+    "variableParser",
+    "templateCommand",
+    "magicWikilink",
+    "codeExecutor",
+    "fileTreeColoring",
+    "autoFolderNoteAndRename",
+    "assistantDot",
+    "instaNote",
+    "transcribe",
+    "homepage",
+];
+
 interface UnifiedBackupPayload {
     schema: "wop-settings-v1";
     exportedAt: string;
     settings: Partial<MyPluginSettings>;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+    return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 function readFileAsText(file: File): Promise<string> {
@@ -159,6 +167,9 @@ function readFileAsText(file: File): Promise<string> {
 export class WopSettingTab extends PluginSettingTab {
     plugin: MyPlugin;
     private activeModuleId: ModuleId = MODULE_SLASH;
+    private modulePanelEl: HTMLElement | null = null;
+    private readonly tabButtons = new Map<ModuleId, HTMLButtonElement>();
+    private readonly statusDots = new Map<ModuleId, HTMLSpanElement>();
     private readonly slashRenderer: SlashModuleSettingsRenderer;
     private readonly variableRenderer: VariableParserSettingsRenderer;
     private readonly templateRenderer: TemplateCommandSettingsRenderer;
@@ -190,6 +201,8 @@ export class WopSettingTab extends PluginSettingTab {
     display(): void {
         const { containerEl } = this;
         containerEl.empty();
+        this.tabButtons.clear();
+        this.statusDots.clear();
 
         // Top header with unified Export / Import for all WOP modules.
         new Setting(containerEl)
@@ -207,51 +220,105 @@ export class WopSettingTab extends PluginSettingTab {
                 }),
             );
 
-        const moduleTabsEl = containerEl.createDiv({ cls: "wop-module-tabs" });
+        const moduleTabsEl = containerEl.createDiv({
+            cls: "wop-module-tabs",
+            attr: { role: "tablist" },
+        });
         for (const tab of MODULE_TABS) {
-            const btn = moduleTabsEl.createEl("button", { cls: "wop-module-tab" });
-            const dot = btn.createSpan({
-                cls: tab.isEnabled(this.plugin.settings)
-                    ? "wop-module-status-dot is-on"
-                    : "wop-module-status-dot",
+            const isActive = this.activeModuleId === tab.id;
+            const btn = moduleTabsEl.createEl("button", {
+                cls: "wop-module-tab",
+                attr: {
+                    type: "button",
+                    role: "tab",
+                    "aria-selected": String(isActive),
+                },
             });
-            dot.title = tab.isEnabled(this.plugin.settings) ? "Enabled" : "Disabled";
+            const enabled = tab.isEnabled(this.plugin.settings);
+            const dot = btn.createSpan({
+                cls: enabled ? "wop-module-status-dot is-on" : "wop-module-status-dot",
+            });
+            dot.title = enabled ? "Enabled" : "Disabled";
             btn.createSpan({ text: tab.label });
 
-            if (this.activeModuleId === tab.id) {
+            if (isActive) {
                 btn.addClass("is-active");
             }
+            this.tabButtons.set(tab.id, btn);
+            this.statusDots.set(tab.id, dot);
+
             btn.addEventListener("click", () => {
+                if (this.activeModuleId === tab.id) {
+                    return;
+                }
                 this.activeModuleId = tab.id;
-                this.display();
+                this.updateActiveTabState();
+                this.renderActivePanel();
             });
         }
 
         containerEl.createEl("hr", { cls: "wop-section-divider" });
 
-        const modulePanelEl = containerEl.createDiv({ cls: "wop-module-panel" });
+        this.modulePanelEl = containerEl.createDiv({
+            cls: "wop-module-panel",
+            attr: { role: "tabpanel" },
+        });
+        this.renderActivePanel();
+    }
+
+    private updateActiveTabState(): void {
+        for (const [id, btn] of this.tabButtons) {
+            const isActive = id === this.activeModuleId;
+            btn.toggleClass("is-active", isActive);
+            btn.setAttribute("aria-selected", String(isActive));
+        }
+    }
+
+    private refreshStatusDots(): void {
+        for (const tab of MODULE_TABS) {
+            const dot = this.statusDots.get(tab.id);
+            if (!dot) {
+                continue;
+            }
+            const enabled = tab.isEnabled(this.plugin.settings);
+            dot.toggleClass("is-on", enabled);
+            dot.title = enabled ? "Enabled" : "Disabled";
+        }
+    }
+
+    private renderActivePanel(): void {
+        const modulePanelEl = this.modulePanelEl;
+        if (!modulePanelEl) {
+            return;
+        }
+        this.refreshStatusDots();
+        modulePanelEl.empty();
+
+        const rerenderPanel = () => this.renderActivePanel();
+        const refreshDots = () => this.refreshStatusDots();
+
         if (this.activeModuleId === MODULE_SLASH) {
-            this.slashRenderer.render(modulePanelEl, () => this.display());
+            this.slashRenderer.render(modulePanelEl, rerenderPanel);
         } else if (this.activeModuleId === MODULE_VARIABLE_PARSER) {
-            this.variableRenderer.render(modulePanelEl, () => this.display());
+            this.variableRenderer.render(modulePanelEl, rerenderPanel);
         } else if (this.activeModuleId === MODULE_TEMPLATE_COMMAND) {
-            this.templateRenderer.render(modulePanelEl);
+            this.templateRenderer.render(modulePanelEl, refreshDots);
         } else if (this.activeModuleId === MODULE_MAGIC_WIKILINK) {
-            this.magicWikilinkRenderer.render(modulePanelEl);
+            this.magicWikilinkRenderer.render(modulePanelEl, refreshDots);
         } else if (this.activeModuleId === MODULE_CODE_EXECUTOR) {
-            this.codeExecutorRenderer.render(modulePanelEl);
+            this.codeExecutorRenderer.render(modulePanelEl, refreshDots);
         } else if (this.activeModuleId === MODULE_FILE_TREE_COLORS) {
-            this.fileTreeColorRenderer.render(modulePanelEl);
+            this.fileTreeColorRenderer.render(modulePanelEl, refreshDots);
         } else if (this.activeModuleId === MODULE_AUTO_FOLDERNOTE_N_RENAME) {
-            this.autoFolderNoteAndRenameSettingsRenderer.render(modulePanelEl, () => this.display());
+            this.autoFolderNoteAndRenameSettingsRenderer.render(modulePanelEl, rerenderPanel);
         } else if (this.activeModuleId === MODULE_ASSISTANT_DOT) {
-            this.assistantDotRenderer.render(modulePanelEl);
+            this.assistantDotRenderer.render(modulePanelEl, refreshDots);
         } else if (this.activeModuleId === MODULE_INSTA_NOTE) {
-            this.instaNoteRenderer.render(modulePanelEl);
+            this.instaNoteRenderer.render(modulePanelEl, refreshDots);
         } else if (this.activeModuleId === MODULE_TRANSCRIBE) {
-            this.transcribeRenderer.render(modulePanelEl, () => this.display());
+            this.transcribeRenderer.render(modulePanelEl, rerenderPanel);
         } else if (this.activeModuleId === MODULE_HOMEPAGE) {
-            this.homepageRenderer.render(modulePanelEl, () => this.display());
+            this.homepageRenderer.render(modulePanelEl, rerenderPanel);
         }
     }
 
@@ -269,7 +336,7 @@ export class WopSettingTab extends PluginSettingTab {
         document.body.appendChild(link);
         link.click();
         link.remove();
-        URL.revokeObjectURL(url);
+        window.setTimeout(() => URL.revokeObjectURL(url), 1000);
         new Notice("Exported all WOP settings.");
     }
 
@@ -277,74 +344,88 @@ export class WopSettingTab extends PluginSettingTab {
         const input = document.createElement("input");
         input.type = "file";
         input.accept = ".json,application/json";
+        input.style.display = "none";
+        document.body.appendChild(input);
 
-        input.addEventListener("change", () => {
-            const file = input.files?.[0];
-            if (!file) {
-                return;
-            }
+        const cleanup = () => {
+            input.remove();
+        };
 
-            void (async () => {
-                try {
-                    const raw = await readFileAsText(file);
-                    const parsed = JSON.parse(raw) as Partial<UnifiedBackupPayload> & Partial<MyPluginSettings>;
-                    const source: Partial<MyPluginSettings> =
-                        parsed && typeof parsed === "object" && parsed.settings && typeof parsed.settings === "object"
-                            ? parsed.settings
-                            : parsed;
+        input.addEventListener("cancel", cleanup, { once: true });
+        input.addEventListener(
+            "change",
+            () => {
+                const file = input.files?.[0];
+                cleanup();
+                if (!file) {
+                    return;
+                }
 
-                    if (!source || typeof source !== "object") {
+                void (async () => {
+                    let parsed: unknown;
+                    try {
+                        const raw = await readFileAsText(file);
+                        parsed = JSON.parse(raw);
+                    } catch {
+                        new Notice("Failed to import settings. Invalid JSON file.");
+                        return;
+                    }
+
+                    if (!isPlainObject(parsed)) {
                         new Notice("Invalid WOP settings JSON file.");
                         return;
                     }
 
-                    const current = this.plugin.settings;
-                    this.plugin.settings = {
-                        slash: source.slash ? normalizeSlashSettings(source.slash) : current.slash,
-                        variableParser: source.variableParser
-                            ? normalizeVariableParserSettings(source.variableParser)
-                            : current.variableParser,
-                        templateCommand: source.templateCommand
-                            ? normalizeTemplateCommandSettings(source.templateCommand)
-                            : current.templateCommand,
-                        magicWikilink: source.magicWikilink
-                            ? normalizeMagicWikilinkSettings(source.magicWikilink)
-                            : current.magicWikilink,
-                        codeExecutor: source.codeExecutor
-                            ? normalizeCodeExecutorSettings(source.codeExecutor)
-                            : current.codeExecutor,
-                        fileTreeColoring: source.fileTreeColoring
-                            ? normalizeFileTreeColorSettings(source.fileTreeColoring)
-                            : current.fileTreeColoring,
-                        autoFolderNoteAndRename: source.autoFolderNoteAndRename
-                            ? normalizeAutoFolderNoteAndRenameSettings(source.autoFolderNoteAndRename)
-                            : current.autoFolderNoteAndRename,
-                        assistantDot: source.assistantDot
-                            ? normalizeAssistantDotSettings(source.assistantDot)
-                            : current.assistantDot,
-                        instaNote: source.instaNote
-                            ? normalizeInstaNoteSettings(source.instaNote)
-                            : current.instaNote,
-                        transcribe: source.transcribe
-                            ? normalizeTranscribeSettings(source.transcribe)
-                            : current.transcribe,
-                        homepage: source.homepage
-                            ? normalizeHomepageSettings(source.homepage)
-                            : current.homepage,
-                    };
+                    let source: Record<string, unknown>;
+                    if ("schema" in parsed || "settings" in parsed) {
+                        if ("schema" in parsed && parsed.schema !== "wop-settings-v1") {
+                            new Notice("Unsupported WOP settings backup schema.");
+                            return;
+                        }
+                        if (!isPlainObject(parsed.settings)) {
+                            new Notice("Invalid WOP settings JSON file.");
+                            return;
+                        }
+                        source = parsed.settings;
+                    } else {
+                        source = parsed;
+                    }
 
-                    await this.plugin.saveSettings();
-                    this.plugin.fileTreeColoring?.refresh();
-                    this.plugin.assistantDot?.applySettings();
-                    this.plugin.homepage?.applySettings();
-                    this.plugin.autoFolderRename?.refreshExplorerDecorations();
-                    this.display();
-                    new Notice("Imported WOP settings successfully.");
-                } catch {
-                    new Notice("Failed to import settings. Invalid JSON file.");
-                }
-            })();
-        });
+                    const recognizedKeys = MODULE_SETTINGS_KEYS.filter((key) => key in source);
+                    if (recognizedKeys.length === 0) {
+                        new Notice("No recognized WOP module settings found in file.");
+                        return;
+                    }
+
+                    const mergedInput: Record<string, unknown> = { ...this.plugin.settings };
+                    for (const key of recognizedKeys) {
+                        const section = source[key];
+                        if (!isPlainObject(section)) {
+                            new Notice(`Invalid settings section for "${key}".`);
+                            return;
+                        }
+                        mergedInput[key] = section;
+                    }
+
+                    try {
+                        this.plugin.settings = normalizeSettings(mergedInput);
+                        await this.plugin.saveSettings();
+                        this.plugin.fileTreeColoring?.refresh();
+                        this.plugin.assistantDot?.applySettings();
+                        this.plugin.homepage?.applySettings();
+                        this.plugin.autoFolderRename?.refreshExplorerDecorations();
+                        this.renderActivePanel();
+                        new Notice("Imported WOP settings successfully.");
+                    } catch (err) {
+                        console.error("[WOP] Failed to apply imported settings:", err);
+                        new Notice(
+                            `Failed to apply imported settings: ${err instanceof Error ? err.message : String(err)}`,
+                        );
+                    }
+                })();
+            },
+            { once: true },
+        );
 
         input.click();
     }

@@ -52,7 +52,9 @@ export class SlashCommandSuggest extends EditorSuggest<SlashCommandItem> {
         }
 
         const token = typed.substring(tokenStart);
-        const groups = this.plugin.settings.slash.triggerGroups.filter((group) => group.enabled);
+        const groups = this.plugin.settings.slash.triggerGroups.filter(
+            (group) => group.enabled && group.trigger.trim().length > 0,
+        );
         const group = groups.find((entry) => token.startsWith(entry.trigger));
         if (!group) {
             this.activeGroupId = null;

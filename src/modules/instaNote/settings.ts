@@ -39,10 +39,24 @@ interface InstaNoteSettingsPluginApi {
         instaNote: InstaNoteSettings;
     };
     saveSettings: () => Promise<void>;
+    instaNote?: {
+        syncLivePopoutSettings: () => void;
+    };
 }
 
 function clamp(value: number, min: number, max: number): number {
     return Math.max(min, Math.min(max, value));
+}
+
+function parseFiniteNumber(raw: unknown): number | null {
+    if (raw === null || raw === undefined) {
+        return null;
+    }
+    if (typeof raw === "string" && raw.trim() === "") {
+        return null;
+    }
+    const num = Number(raw);
+    return Number.isFinite(num) ? num : null;
 }
 
 function cleanVaultPath(raw: unknown): string {
@@ -55,9 +69,9 @@ function cleanVaultPath(raw: unknown): string {
 export function normalizeInstaNoteSettings(
     data: Partial<InstaNoteSettings> | null | undefined,
 ): InstaNoteSettings {
-    const rawW = Number(data?.popoutWidth);
-    const rawH = Number(data?.popoutHeight);
-    const rawOpacity = Number(data?.opacity);
+    const rawW = parseFiniteNumber(data?.popoutWidth);
+    const rawH = parseFiniteNumber(data?.popoutHeight);
+    const rawOpacity = parseFiniteNumber(data?.opacity);
     const prefix = String(data?.filenamePrefix ?? DEFAULT_INSTA_NOTE_SETTINGS.filenamePrefix).trim();
 
     return {
@@ -67,16 +81,16 @@ export function normalizeInstaNoteSettings(
         restoreLastTab: data?.restoreLastTab ?? DEFAULT_INSTA_NOTE_SETTINGS.restoreLastTab,
         lastOpenedNotePath: cleanVaultPath(data?.lastOpenedNotePath),
         filenamePrefix: prefix || DEFAULT_INSTA_NOTE_SETTINGS.filenamePrefix,
-        popoutWidth: Number.isFinite(rawW)
+        popoutWidth: rawW !== null
             ? clamp(Math.round(rawW), 280, 2400)
             : DEFAULT_INSTA_NOTE_SETTINGS.popoutWidth,
-        popoutHeight: Number.isFinite(rawH)
+        popoutHeight: rawH !== null
             ? clamp(Math.round(rawH), 240, 1800)
             : DEFAULT_INSTA_NOTE_SETTINGS.popoutHeight,
         alwaysOnTop: data?.alwaysOnTop ?? DEFAULT_INSTA_NOTE_SETTINGS.alwaysOnTop,
         popoutX: typeof data?.popoutX === "number" && Number.isFinite(data.popoutX) ? Math.round(data.popoutX) : null,
         popoutY: typeof data?.popoutY === "number" && Number.isFinite(data.popoutY) ? Math.round(data.popoutY) : null,
-        opacity: Number.isFinite(rawOpacity)
+        opacity: rawOpacity !== null
             ? clamp(Math.round(rawOpacity * 100) / 100, 0.3, 1)
             : DEFAULT_INSTA_NOTE_SETTINGS.opacity,
         rememberSize: data?.rememberSize ?? DEFAULT_INSTA_NOTE_SETTINGS.rememberSize,
@@ -90,7 +104,7 @@ export class InstaNoteSettingsRenderer {
         this.plugin = plugin;
     }
 
-    render(containerEl: HTMLElement): void {
+    render(containerEl: HTMLElement, onStatusChange?: () => void): void {
         const cfg = this.plugin.settings.instaNote;
 
         new Setting(containerEl)
@@ -100,6 +114,7 @@ export class InstaNoteSettingsRenderer {
                 toggle.setValue(cfg.enabled).onChange(async (value) => {
                     cfg.enabled = value;
                     await this.plugin.saveSettings();
+                    onStatusChange?.();
                 }),
             );
 
@@ -157,6 +172,7 @@ export class InstaNoteSettingsRenderer {
                     .setDynamicTooltip()
                     .onChange(async (value) => {
                         cfg.opacity = value;
+                        this.plugin.instaNote?.syncLivePopoutSettings();
                         await this.plugin.saveSettings();
                     }),
             );
@@ -167,6 +183,7 @@ export class InstaNoteSettingsRenderer {
             .addToggle((toggle) =>
                 toggle.setValue(cfg.alwaysOnTop).onChange(async (value) => {
                     cfg.alwaysOnTop = value;
+                    this.plugin.instaNote?.syncLivePopoutSettings();
                     await this.plugin.saveSettings();
                 }),
             );
@@ -187,10 +204,15 @@ export class InstaNoteSettingsRenderer {
                 text.setPlaceholder("480")
                     .setValue(String(cfg.popoutWidth))
                     .onChange(async (value) => {
-                        if (!value.trim()) {
+                        const trimmed = value.trim();
+                        if (!trimmed) {
                             return;
                         }
-                        const parsed = normalizeInstaNoteSettings({ ...cfg, popoutWidth: Number(value) });
+                        const num = Number(trimmed);
+                        if (!Number.isFinite(num)) {
+                            return;
+                        }
+                        const parsed = normalizeInstaNoteSettings({ ...cfg, popoutWidth: num });
                         cfg.popoutWidth = parsed.popoutWidth;
                         await this.plugin.saveSettings();
                     });
@@ -206,10 +228,15 @@ export class InstaNoteSettingsRenderer {
                 text.setPlaceholder("600")
                     .setValue(String(cfg.popoutHeight))
                     .onChange(async (value) => {
-                        if (!value.trim()) {
+                        const trimmed = value.trim();
+                        if (!trimmed) {
                             return;
                         }
-                        const parsed = normalizeInstaNoteSettings({ ...cfg, popoutHeight: Number(value) });
+                        const num = Number(trimmed);
+                        if (!Number.isFinite(num)) {
+                            return;
+                        }
+                        const parsed = normalizeInstaNoteSettings({ ...cfg, popoutHeight: num });
                         cfg.popoutHeight = parsed.popoutHeight;
                         await this.plugin.saveSettings();
                     });

@@ -31,6 +31,8 @@ export interface DotModePanelConfig {
     submitLabel: string;
     /** Empty-state text when no recent items exist. */
     emptyListText?: string;
+    /** Empty-state text when no saved history items exist. */
+    emptyHistoryText?: string;
     /** Handler called immediately when the user submits input; card collapses right away. */
     onSubmit: (value: string) => void | Promise<void>;
     /** Handler called when the user clicks an item in the recent list. */
@@ -58,9 +60,12 @@ export interface SerializedDotMode {
     icon: string;
     order: number;
     hasPanel: boolean;
+    hasRetry: boolean;
+    unreadCount: number;
     inputPlaceholder?: string;
     submitLabel?: string;
     emptyListText?: string;
+    emptyHistoryText?: string;
 }
 
 export interface DotBridgeSnapshot {
@@ -76,4 +81,5 @@ export interface DotBridgeSnapshot {
         dotSize: number;
         opacity: number;
     };
+    isExpanded: boolean;
 }

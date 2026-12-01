@@ -1,8 +1,8 @@
-import { ChildProcess, spawn } from "child_process";
+import { ChildProcess, SpawnOptions, spawn } from "child_process";
 import * as fs from "fs/promises";
 import * as os from "os";
 import * as path from "path";
-import { requestUrl } from "obsidian";
+import { Notice, requestUrl } from "obsidian";
 import type { TranscribeSettings } from "./settings";
 import type { TranscribeJobStatus, TranscriptSegment } from "./types";
 
@@ -13,6 +13,17 @@ const UTF8_SPAWN_ENV: NodeJS.ProcessEnv = {
     LANG: "C.UTF-8",
     LC_ALL: "C.UTF-8",
 };
+
+export class PipelineCancelledError extends Error {
+    constructor(message = "Transcription cancelled.") {
+        super(message);
+        this.name = "PipelineCancelledError";
+    }
+}
+
+export function isPipelineCancelledError(err: unknown): boolean {
+    return err instanceof PipelineCancelledError;
+}
 
 export interface PipelineProgressEvent {
     status: TranscribeJobStatus;
@@ -55,47 +66,146 @@ function parseWhisperTimeToSec(raw: string): number {
 
 export function parseHighlightedIds(rawText: string): Set<number> {
     const ids = new Set<number>();
-    const trimmed = rawText.trim();
-    if (!trimmed) {
+    const cleaned = rawText
+        .replace(/<think>[\s\S]*?<\/think>/gi, "")
+        .replace(/<think>[\s\S]*$/gi, "")
+        .replace(/```(?:json)?\s*/gi, "")
+        .replace(/```/g, "")
+        .trim();
+
+    if (!cleaned) {
         return ids;
     }
 
-    const tryParseArray = (candidate: string): boolean => {
+    const parseArray = (candidate: string): number[] | null => {
         try {
             const parsed: unknown = JSON.parse(candidate);
-            if (Array.isArray(parsed)) {
-                for (const item of parsed) {
-                    const n = Number(item);
-                    if (Number.isInteger(n) && n > 0) {
-                        ids.add(n);
-                    }
-                }
-                return true;
+            if (!Array.isArray(parsed)) {
+                return null;
             }
+            const valid: number[] = [];
+            for (const item of parsed) {
+                if (typeof item === "number") {
+                    if (Number.isInteger(item) && item > 0) {
+                        valid.push(item);
+                    } else {
+                        return null;
+                    }
+                } else if (typeof item === "string" && /^\s*\d+\s*$/.test(item)) {
+                    const n = Number(item.trim());
+                    if (Number.isInteger(n) && n > 0) {
+                        valid.push(n);
+                    } else {
+                        return null;
+                    }
+                } else {
+                    return null;
+                }
+            }
+            return valid;
         } catch {
-            // Continue to fallback extraction.
+            return null;
         }
-        return false;
     };
 
-    if (tryParseArray(trimmed)) {
+    const direct = parseArray(cleaned);
+    if (direct !== null) {
+        direct.forEach((n) => ids.add(n));
         return ids;
     }
 
-    const arrayMatch = trimmed.match(/\[\s*\d+(?:\s*,\s*\d+)*\s*\]/);
-    if (arrayMatch && tryParseArray(arrayMatch[0])) {
-        return ids;
+    const matches = cleaned.match(/\[\s*(?:(?:"\d+"|\d+)(?:\s*,\s*(?:"\d+"|\d+))*)?\s*\]/g);
+    if (matches) {
+        for (let i = matches.length - 1; i >= 0; i--) {
+            const candidate = matches[i];
+            if (!candidate) {
+                continue;
+            }
+            const parsed = parseArray(candidate);
+            if (parsed !== null) {
+                parsed.forEach((n) => ids.add(n));
+                return ids;
+            }
+        }
     }
 
     return ids;
+}
+
+function spawnCommand(
+    command: string,
+    args: string[],
+    options: SpawnOptions = {},
+): ChildProcess {
+    const baseOptions: SpawnOptions = {
+        windowsHide: true,
+        env: UTF8_SPAWN_ENV,
+        ...options,
+    };
+
+    if (process.platform === "win32") {
+        if (/\.(bat|cmd)$/i.test(command)) {
+            const comspec = process.env.ComSpec || "cmd.exe";
+            return spawn(comspec, ["/d", "/s", "/c", command, ...args], baseOptions);
+        }
+        return spawn(command, args, baseOptions);
+    }
+
+    return spawn(command, args, {
+        ...baseOptions,
+        detached: true,
+    });
+}
+
+function resolveLlamaServerEndpoint(rawUrl: string): { host: string; port: string; baseUrl: string } {
+    const trimmed = rawUrl.trim() || "http://127.0.0.1:8080";
+    const parsed = new URL(trimmed);
+    const protocol = parsed.protocol || "http:";
+    const host = parsed.hostname || "127.0.0.1";
+    const port = parsed.port || "8080";
+    const hostForUrl = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+    return {
+        host,
+        port,
+        baseUrl: `${protocol}//${hostForUrl}:${port}`,
+    };
+}
+
+function isFatalHighlightError(err: unknown): boolean {
+    if (isPipelineCancelledError(err)) {
+        return true;
+    }
+    const code = (err as { code?: string } | null)?.code;
+    if (
+        code === "ENOENT" ||
+        code === "EACCES" ||
+        code === "EPERM" ||
+        code === "ECONNREFUSED" ||
+        code === "ENOTFOUND"
+    ) {
+        return true;
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    return (
+        /Configure the .*model path/i.test(msg) ||
+        /Executable not found/i.test(msg) ||
+        /Permission denied/i.test(msg) ||
+        /ENOENT|EACCES|EPERM|ECONNREFUSED|ERR_CONNECTION_REFUSED|ENOTFOUND|net::ERR_/i.test(msg)
+    );
 }
 
 /**
  * Forcefully terminates a spawned process AND its entire child tree (critical on Windows
  * to release CUDA VRAM held by llama-server / whisper-cli / Python faster-whisper).
  */
-export function killProcessTree(child: ChildProcess | null | undefined): Promise<void> {
-    if (!child || child.killed || child.exitCode !== null) {
+export function killProcessTree(
+    child: ChildProcess | null | undefined,
+    forceTree = false,
+): Promise<void> {
+    if (!child) {
+        return Promise.resolve();
+    }
+    if (!forceTree && (child.killed || child.exitCode !== null)) {
         return Promise.resolve();
     }
 
@@ -125,20 +235,36 @@ export function killProcessTree(child: ChildProcess | null | undefined): Promise
             return;
         }
 
-        try {
-            child.kill("SIGTERM");
-        } catch {
+        const signalGroup = (signal: NodeJS.Signals): boolean => {
+            try {
+                process.kill(-pid, signal);
+                return true;
+            } catch {
+                try {
+                    child.kill(signal);
+                    return true;
+                } catch {
+                    return false;
+                }
+            }
+        };
+
+        if (!signalGroup("SIGTERM")) {
             resolve();
+            return;
+        }
+
+        if (child.exitCode !== null) {
+            setTimeout(() => {
+                signalGroup("SIGKILL");
+                resolve();
+            }, 300);
             return;
         }
 
         const timer = setTimeout(() => {
             if (child.exitCode === null) {
-                try {
-                    child.kill("SIGKILL");
-                } catch {
-                    // Ignore.
-                }
+                signalGroup("SIGKILL");
             }
             resolve();
         }, 1200);
@@ -167,13 +293,13 @@ function runQuickCommand(
     timeoutMs = 15000,
 ): Promise<{ code: number | null; stdout: string; stderr: string }> {
     return new Promise((resolve, reject) => {
-        const child = spawn(command, args, { windowsHide: true, env: UTF8_SPAWN_ENV });
+        const child = spawnCommand(command, args, { stdio: ["ignore", "pipe", "pipe"] });
         let stdout = "";
         let stderr = "";
         let settled = false;
 
         const finalizeKill = async (): Promise<void> => {
-            await killProcessTree(child);
+            await killProcessTree(child, true);
         };
 
         const timer = setTimeout(() => {
@@ -185,10 +311,10 @@ function runQuickCommand(
             }
         }, timeoutMs);
 
-        child.stdout.on("data", (chunk: Buffer) => {
+        child.stdout?.on("data", (chunk: Buffer) => {
             stdout += chunk.toString("utf8");
         });
-        child.stderr.on("data", (chunk: Buffer) => {
+        child.stderr?.on("data", (chunk: Buffer) => {
             stderr += chunk.toString("utf8");
         });
         child.on("error", (err) => {
@@ -435,11 +561,23 @@ function buildLlamaServerArgs(settings: TranscribeSettings, host: string, port: 
 
 export class TranscribePipelineRunner {
     private readonly activeProcesses = new Set<ChildProcess>();
+    private cancelled = false;
+
+    private assertNotCancelled(): void {
+        if (this.cancelled) {
+            throw new PipelineCancelledError();
+        }
+    }
 
     async killAll(): Promise<void> {
         const procs = Array.from(this.activeProcesses);
         this.activeProcesses.clear();
-        await Promise.all(procs.map((proc) => killProcessTree(proc)));
+        await Promise.all(procs.map((proc) => killProcessTree(proc, true)));
+    }
+
+    async cancelAll(): Promise<void> {
+        this.cancelled = true;
+        await this.killAll();
     }
 
     /**
@@ -449,19 +587,23 @@ export class TranscribePipelineRunner {
      * 3. Unload Whisper + release VRAM + delete temp audio
      * 4. Load llama-server at max GPU layers (MTP enabled)
      * 5. Unload llama-server + release 100% VRAM
-     * 6. Emit Ready state & notification
+     * 6. Return segments so caller writes cache before transitioning to ready
      */
     async runJob(
         url: string,
         settings: TranscribeSettings,
         onProgress: (evt: PipelineProgressEvent) => void,
     ): Promise<PipelineResult> {
+        this.assertNotCancelled();
         const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "wop-transcribe-"));
 
         try {
             // Stage 1: yt-dlp audio ingestion (0% -> 15%)
+            this.assertNotCancelled();
             onProgress({ status: "downloading", progress: 2, stageLabel: "yt-dlp: Fetching metadata" });
             const title = await this.fetchTitle(url, settings);
+
+            this.assertNotCancelled();
             onProgress({ status: "downloading", progress: 5, stageLabel: "yt-dlp: Downloading audio", title });
 
             const audioPath = await this.downloadAudio(url, tempDir, settings, (dlPct) => {
@@ -470,7 +612,9 @@ export class TranscribePipelineRunner {
             });
 
             // Stage 2: Load Whisper at max optimal VRAM parallelism (15% -> 75%)
+            this.assertNotCancelled();
             const parallel = await resolveWhisperParallelWorkers(settings);
+            this.assertNotCancelled();
             onProgress({
                 status: "transcribing",
                 progress: 16,
@@ -488,23 +632,26 @@ export class TranscribePipelineRunner {
             });
 
             // Stage 3: Explicitly unload Whisper & reclaim VRAM before loading LLM (75% -> 78%)
+            this.assertNotCancelled();
             onProgress({ status: "transcribing", progress: 76, stageLabel: "Unloading Whisper & freeing VRAM", title });
             await this.killAll();
             await fs.rm(audioPath, { force: true }).catch(() => undefined);
             // Brief settle pause so Windows CUDA driver releases Whisper VRAM before LLM loads.
             await new Promise((resolve) => setTimeout(resolve, 500));
 
-            // Stage 4 & 5: Load LLM max (llama-server + MTP) -> score -> unload LLM (78% -> 100%)
+            // Stage 4 & 5: Load LLM max (llama-server + MTP) -> score -> unload LLM (78% -> 99%)
+            this.assertNotCancelled();
             onProgress({ status: "highlighting", progress: 79, stageLabel: "Loading LLM (llama-server)", title });
-            const segments = await this.runHighlighting(rawSegments, settings, (hlPct, label) => {
+            const segments = await this.runHighlighting(rawSegments, tempDir, settings, (hlPct, label) => {
                 const mapped = 80 + (hlPct / 100) * 18;
                 onProgress({ status: "highlighting", progress: mapped, stageLabel: label, title });
             });
 
+            this.assertNotCancelled();
             onProgress({ status: "highlighting", progress: 99, stageLabel: "Unloading LLM & freeing VRAM", title });
             await this.killAll();
 
-            onProgress({ status: "ready", progress: 100, stageLabel: "Done", title });
+            this.assertNotCancelled();
             return { title, segments };
         } finally {
             await this.killAll();
@@ -520,8 +667,12 @@ export class TranscribePipelineRunner {
             onStderrLine?: (line: string) => void;
         } = {},
     ): Promise<{ stdout: string; stderr: string }> {
+        if (this.cancelled) {
+            return Promise.reject(new PipelineCancelledError());
+        }
+
         return new Promise((resolve, reject) => {
-            const child = spawn(command, args, { windowsHide: true, env: UTF8_SPAWN_ENV });
+            const child = spawnCommand(command, args, { stdio: ["ignore", "pipe", "pipe"] });
             this.activeProcesses.add(child);
 
             let stdout = "";
@@ -529,7 +680,7 @@ export class TranscribePipelineRunner {
             let stdoutBuf = "";
             let stderrBuf = "";
 
-            child.stdout.on("data", (chunk: Buffer) => {
+            child.stdout?.on("data", (chunk: Buffer) => {
                 const text = chunk.toString("utf8");
                 stdout += text;
                 if (options.onStdoutLine) {
@@ -540,7 +691,7 @@ export class TranscribePipelineRunner {
                 }
             });
 
-            child.stderr.on("data", (chunk: Buffer) => {
+            child.stderr?.on("data", (chunk: Buffer) => {
                 const text = chunk.toString("utf8");
                 stderr += text;
                 if (options.onStderrLine) {
@@ -553,8 +704,12 @@ export class TranscribePipelineRunner {
 
             child.on("error", (err) => {
                 this.activeProcesses.delete(child);
-                void killProcessTree(child);
-                reject(new Error(formatSpawnError(command, err)));
+                void killProcessTree(child, true);
+                if (this.cancelled) {
+                    reject(new PipelineCancelledError());
+                } else {
+                    reject(new Error(formatSpawnError(command, err)));
+                }
             });
 
             child.on("close", (code) => {
@@ -565,8 +720,10 @@ export class TranscribePipelineRunner {
                 if (stderrBuf && options.onStderrLine) {
                     options.onStderrLine(stderrBuf);
                 }
-                void killProcessTree(child).finally(() => {
-                    if (code === 0) {
+                void killProcessTree(child, true).finally(() => {
+                    if (this.cancelled) {
+                        reject(new PipelineCancelledError());
+                    } else if (code === 0) {
                         resolve({ stdout, stderr });
                     } else {
                         reject(new Error(`${command} exited with code ${String(code)}: ${stderr.slice(-400)}`));
@@ -577,6 +734,7 @@ export class TranscribePipelineRunner {
     }
 
     private async fetchTitle(url: string, settings: TranscribeSettings): Promise<string> {
+        this.assertNotCancelled();
         try {
             // --dump-single-json emits ASCII-escaped Unicode (\uXXXX), preventing Windows ANSI/CP1252 mojibake.
             const { stdout } = await this.spawnTracked(settings.ytDlpPath, [
@@ -592,7 +750,10 @@ export class TranscribePipelineRunner {
             if (title) {
                 return title;
             }
-        } catch {
+        } catch (err) {
+            if (isPipelineCancelledError(err) || this.cancelled) {
+                throw err instanceof PipelineCancelledError ? err : new PipelineCancelledError();
+            }
             // Fallback to URL-derived title.
         }
         return url.replace(/^https?:\/\//i, "").slice(0, 64);
@@ -604,6 +765,7 @@ export class TranscribePipelineRunner {
         settings: TranscribeSettings,
         onPercent: (pct: number) => void,
     ): Promise<string> {
+        this.assertNotCancelled();
         const useWav = settings.sttEngine !== "faster-whisper";
         const ext = useWav ? "wav" : "opus";
         const outTemplate = path.join(tempDir, `audio.%(ext)s`);
@@ -634,7 +796,9 @@ export class TranscribePipelineRunner {
             return expectedPath;
         }
         const entries = await fs.readdir(tempDir);
-        const fallback = entries.find((name) => name.startsWith("audio."));
+        const fallback = entries.find(
+            (name) => name.startsWith("audio.") && !/\.(part|ytdl|tmp)$/i.test(name),
+        );
         if (fallback) {
             return path.join(tempDir, fallback);
         }
@@ -648,6 +812,7 @@ export class TranscribePipelineRunner {
         parallel: { workers: number; batchSize: number },
         onPercent: (pct: number) => void,
     ): Promise<TranscriptSegment[]> {
+        this.assertNotCancelled();
         if (settings.sttEngine === "whisper-cli") {
             return this.runWhisperCli(audioPath, tempDir, settings, parallel.workers, onPercent);
         }
@@ -916,7 +1081,11 @@ export class TranscribePipelineRunner {
         }
     }
 
-    private async startManagedLlamaServer(settings: TranscribeSettings): Promise<ChildProcess> {
+    private async startManagedLlamaServer(
+        settings: TranscribeSettings,
+        endpoint: { host: string; port: string; baseUrl: string },
+    ): Promise<ChildProcess> {
+        this.assertNotCancelled();
         if (!settings.llamaModelPath) {
             throw new Error("Configure the main GGUF model path in WOP → Transcribe settings.");
         }
@@ -924,20 +1093,24 @@ export class TranscribePipelineRunner {
             throw new Error("Configure the separate MTP GGUF path in WOP → Transcribe settings.");
         }
 
-        const parsed = new URL(settings.llamaServerUrl);
-        const host = parsed.hostname || "127.0.0.1";
-        const port = parsed.port || "8080";
-        const args = buildLlamaServerArgs(settings, host, port);
-
-        const serverProc = spawn(settings.llamaServerPath, args, { windowsHide: true, env: UTF8_SPAWN_ENV });
+        const args = buildLlamaServerArgs(settings, endpoint.host, endpoint.port);
+        const serverProc = spawnCommand(settings.llamaServerPath, args, {
+            stdio: ["ignore", "ignore", "pipe"],
+        });
         this.activeProcesses.add(serverProc);
 
         let stderrTail = "";
-        serverProc.stderr.on("data", (chunk: Buffer) => {
+        serverProc.stderr?.on("data", (chunk: Buffer) => {
             stderrTail = (stderrTail + chunk.toString("utf8")).slice(-600);
         });
 
         let exitedEarly = false;
+        let spawnErrorMsg = "";
+        serverProc.on("error", (err) => {
+            exitedEarly = true;
+            spawnErrorMsg = formatSpawnError(settings.llamaServerPath, err);
+            this.activeProcesses.delete(serverProc);
+        });
         serverProc.on("exit", () => {
             exitedEarly = true;
             this.activeProcesses.delete(serverProc);
@@ -945,47 +1118,64 @@ export class TranscribePipelineRunner {
 
         const deadline = Date.now() + 90000;
         while (Date.now() < deadline) {
-            if (exitedEarly) {
-                throw new Error(`llama-server exited during startup: ${stderrTail}`);
+            if (this.cancelled) {
+                this.activeProcesses.delete(serverProc);
+                await killProcessTree(serverProc, true);
+                throw new PipelineCancelledError();
             }
-            if (await this.isLlamaServerHealthy(settings.llamaServerUrl)) {
+            if (exitedEarly) {
+                throw new Error(spawnErrorMsg || `llama-server exited during startup: ${stderrTail}`);
+            }
+            if (await this.isLlamaServerHealthy(endpoint.baseUrl)) {
                 return serverProc;
             }
             await new Promise((resolve) => setTimeout(resolve, 500));
         }
 
-        await killProcessTree(serverProc);
         this.activeProcesses.delete(serverProc);
+        await killProcessTree(serverProc, true);
         throw new Error(`Timed out waiting for llama-server to become healthy: ${stderrTail}`);
     }
 
     private async runHighlighting(
         segments: TranscriptSegment[],
+        tempDir: string,
         settings: TranscribeSettings,
         onPercent: (pct: number, label: string) => void,
     ): Promise<TranscriptSegment[]> {
+        this.assertNotCancelled();
         if (segments.length === 0) {
             onPercent(100, "Done");
             return segments;
         }
 
         let managedServer: ChildProcess | null = null;
+        const managedEndpoint =
+            settings.llmMode === "llama-server" && settings.llamaServerAutoManage
+                ? resolveLlamaServerEndpoint(settings.llamaServerUrl)
+                : null;
+        const effectiveBaseUrl = managedEndpoint
+            ? managedEndpoint.baseUrl
+            : settings.llamaServerUrl.replace(/\/+$/, "");
 
         try {
             if (
-                settings.llmMode === "llama-server" &&
-                settings.llamaServerAutoManage &&
-                !(await this.isLlamaServerHealthy(settings.llamaServerUrl))
+                managedEndpoint &&
+                !(await this.isLlamaServerHealthy(managedEndpoint.baseUrl))
             ) {
+                this.assertNotCancelled();
                 onPercent(5, "Loading llama-server (max GPU)");
-                managedServer = await this.startManagedLlamaServer(settings);
+                managedServer = await this.startManagedLlamaServer(settings, managedEndpoint);
             }
 
             const batchSize = Math.max(20, settings.highlightBatchSize);
             const totalBatches = Math.ceil(segments.length / batchSize);
             const highlightedIds = new Set<number>();
+            let failedBatches = 0;
+            let lastBatchError = "";
 
             for (let b = 0; b < totalBatches; b++) {
+                this.assertNotCancelled();
                 const slice = segments.slice(b * batchSize, (b + 1) * batchSize);
                 const numberedBlock = slice.map((seg) => `${seg.id}: [${seg.timestamp}] ${seg.text}`).join("\n");
                 const fullPrompt = `${settings.highlightPrompt}\n\n${numberedBlock}\n\nJSON array:`;
@@ -993,17 +1183,30 @@ export class TranscribePipelineRunner {
                 let rawOutput = "";
                 try {
                     if (settings.llmMode === "llama-server") {
-                        rawOutput = await this.callLlamaServer(fullPrompt, settings);
+                        rawOutput = await this.callLlamaServer(fullPrompt, effectiveBaseUrl);
                     } else {
-                        rawOutput = await this.callLlamaCli(fullPrompt, settings);
+                        rawOutput = await this.callLlamaCli(fullPrompt, tempDir, b, settings);
                     }
-                } catch {
+                } catch (err) {
+                    if (this.cancelled || isFatalHighlightError(err)) {
+                        throw err;
+                    }
+                    failedBatches += 1;
+                    lastBatchError = err instanceof Error ? err.message : String(err);
                     rawOutput = "[]";
                 }
 
+                this.assertNotCancelled();
                 const batchIds = parseHighlightedIds(rawOutput);
                 batchIds.forEach((id) => highlightedIds.add(id));
                 onPercent(10 + ((b + 1) / totalBatches) * 90, `LLM highlighting (${b + 1}/${totalBatches})`);
+            }
+
+            if (failedBatches > 0) {
+                new Notice(
+                    `Highlight scoring failed for ${failedBatches}/${totalBatches} batch(es): ${lastBatchError}`,
+                    8000,
+                );
             }
 
             return segments.map((seg) => ({
@@ -1013,13 +1216,13 @@ export class TranscribePipelineRunner {
         } finally {
             if (managedServer) {
                 this.activeProcesses.delete(managedServer);
-                await killProcessTree(managedServer);
+                await killProcessTree(managedServer, true);
             }
         }
     }
 
-    private async callLlamaServer(prompt: string, settings: TranscribeSettings): Promise<string> {
-        const endpoint = `${settings.llamaServerUrl.replace(/\/+$/, "")}/v1/chat/completions`;
+    private async callLlamaServer(prompt: string, baseUrl: string): Promise<string> {
+        const endpoint = `${baseUrl.replace(/\/+$/, "")}/v1/chat/completions`;
         const response = await requestUrl({
             url: endpoint,
             method: "POST",
@@ -1047,33 +1250,47 @@ export class TranscribePipelineRunner {
         return data.choices?.[0]?.message?.content ?? "[]";
     }
 
-    private async callLlamaCli(prompt: string, settings: TranscribeSettings): Promise<string> {
+    private async callLlamaCli(
+        prompt: string,
+        tempDir: string,
+        batchIndex: number,
+        settings: TranscribeSettings,
+    ): Promise<string> {
         if (!settings.llamaModelPath) {
             throw new Error("Configure the llama.cpp GGUF model path in WOP → Transcribe settings.");
         }
 
-        const args = [
-            "-m",
-            settings.llamaModelPath,
-            "-ngl",
-            String(settings.llamaNgl),
-            "-c",
-            String(settings.llamaContextSize),
-            "-t",
-            String(settings.llamaThreads),
-            "--temp",
-            "0.1",
-            "--no-display-prompt",
-            "-n",
-            "512",
-            "-p",
-            prompt,
-        ];
-        if (settings.llamaFlashAttn) {
-            args.push("-fa", "on");
-        }
+        const promptFile = path.join(tempDir, `highlight-prompt-${batchIndex}.txt`);
+        await fs.writeFile(promptFile, prompt, "utf8");
 
-        const { stdout } = await this.spawnTracked(settings.llamaCliPath, args);
-        return stdout;
+        try {
+            const args = [
+                "-m",
+                settings.llamaModelPath,
+                "-ngl",
+                String(settings.llamaNgl),
+                "-c",
+                String(settings.llamaContextSize),
+                "-t",
+                String(settings.llamaThreads),
+                "--temp",
+                "0.1",
+                "--no-display-prompt",
+                "--single-turn",
+                "-no-cnv",
+                "-n",
+                "512",
+                "-f",
+                promptFile,
+            ];
+            if (settings.llamaFlashAttn) {
+                args.push("-fa", "on");
+            }
+
+            const { stdout } = await this.spawnTracked(settings.llamaCliPath, args);
+            return stdout;
+        } finally {
+            await fs.rm(promptFile, { force: true }).catch(() => undefined);
+        }
     }
 }

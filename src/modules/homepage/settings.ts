@@ -88,6 +88,7 @@ export class HomepageSettingsRenderer {
 
     render(containerEl: HTMLElement, rerender: () => void): void {
         const cfg = this.plugin.settings.homepage;
+        const supportsNoteLeafOptions = cfg.kind === "note" || cfg.kind === "random";
 
         new Setting(containerEl)
             .setName("Enable homepage")
@@ -97,12 +98,16 @@ export class HomepageSettingsRenderer {
                     cfg.enabled = value;
                     await this.plugin.saveSettings();
                     this.plugin.homepage?.applySettings();
+                    rerender();
                 }),
             )
             .addButton((btn) =>
-                btn.setButtonText("Open now").onClick(() => {
-                    void this.plugin.homepage?.openHomepage();
-                }),
+                btn
+                    .setButtonText("Open now")
+                    .setDisabled(!cfg.enabled)
+                    .onClick(() => {
+                        void this.plugin.homepage?.openHomepage();
+                    }),
             );
 
         new Setting(containerEl)
@@ -154,46 +159,48 @@ export class HomepageSettingsRenderer {
                 }),
             );
 
-        new Setting(containerEl)
-            .setName("Existing tabs behavior")
-            .setDesc("Decide what happens to open tabs when opening the homepage.")
-            .addDropdown((dropdown) =>
-                dropdown
-                    .addOption("replace-last", "Replace active tab")
-                    .addOption("retain", "Keep tabs (open in new tab)")
-                    .addOption("replace-all", "Replace all open tabs")
-                    .setValue(cfg.openMode)
-                    .onChange(async (value) => {
-                        cfg.openMode = value as HomepageOpenMode;
+        if (supportsNoteLeafOptions) {
+            new Setting(containerEl)
+                .setName("Existing tabs behavior")
+                .setDesc("Decide what happens to open tabs when opening the homepage.")
+                .addDropdown((dropdown) =>
+                    dropdown
+                        .addOption("replace-last", "Replace active tab")
+                        .addOption("retain", "Keep tabs (open in new tab)")
+                        .addOption("replace-all", "Replace all open tabs")
+                        .setValue(cfg.openMode)
+                        .onChange(async (value) => {
+                            cfg.openMode = value as HomepageOpenMode;
+                            await this.plugin.saveSettings();
+                        }),
+                );
+
+            new Setting(containerEl)
+                .setName("Opening view mode")
+                .setDesc("Choose the view mode when opening a note homepage.")
+                .addDropdown((dropdown) =>
+                    dropdown
+                        .addOption("default", "Obsidian default")
+                        .addOption("preview", "Reading view")
+                        .addOption("live", "Live preview")
+                        .addOption("source", "Source mode")
+                        .setValue(cfg.viewMode)
+                        .onChange(async (value) => {
+                            cfg.viewMode = value as HomepageViewMode;
+                            await this.plugin.saveSettings();
+                        }),
+                );
+
+            new Setting(containerEl)
+                .setName("Pin homepage tab")
+                .setDesc("Pin the homepage tab after opening.")
+                .addToggle((toggle) =>
+                    toggle.setValue(cfg.pinTab).onChange(async (value) => {
+                        cfg.pinTab = value;
                         await this.plugin.saveSettings();
                     }),
-            );
-
-        new Setting(containerEl)
-            .setName("Opening view mode")
-            .setDesc("Choose the view mode when opening a note homepage.")
-            .addDropdown((dropdown) =>
-                dropdown
-                    .addOption("default", "Obsidian default")
-                    .addOption("preview", "Reading view")
-                    .addOption("live", "Live preview")
-                    .addOption("source", "Source mode")
-                    .setValue(cfg.viewMode)
-                    .onChange(async (value) => {
-                        cfg.viewMode = value as HomepageViewMode;
-                        await this.plugin.saveSettings();
-                    }),
-            );
-
-        new Setting(containerEl)
-            .setName("Pin homepage tab")
-            .setDesc("Pin the homepage tab after opening.")
-            .addToggle((toggle) =>
-                toggle.setValue(cfg.pinTab).onChange(async (value) => {
-                    cfg.pinTab = value;
-                    await this.plugin.saveSettings();
-                }),
-            );
+                );
+        }
 
         new Setting(containerEl)
             .setName("Show ribbon icon")

@@ -1,5 +1,6 @@
 import { Setting } from "obsidian";
 import type MyPlugin from "../../main";
+import { safeNoteTitle } from "../../utils/vaultPaths";
 import { addVaultNotePickerSetting } from "../../utils/vaultPickers";
 
 export type FolderNoteStorageMode = "inside-same-name" | "inside-index";
@@ -47,10 +48,12 @@ export function normalizeAutoFolderNoteAndRenameSettings(
     return {
         enabled: data?.enabled ?? DEFAULT_AUTO_FOLDER_RENAME_SETTINGS.enabled,
         storageMode,
-        indexFileName:
+        indexFileName: safeNoteTitle(
             String(data?.indexFileName ?? DEFAULT_AUTO_FOLDER_RENAME_SETTINGS.indexFileName)
                 .trim()
-                .replace(/\.md$/i, "") || "index",
+                .replace(/\.md$/i, ""),
+            "index",
+        ),
         hideFolderNotesInExplorer:
             data?.hideFolderNotesInExplorer ?? DEFAULT_AUTO_FOLDER_RENAME_SETTINGS.hideFolderNotesInExplorer,
         underlineFolderWithNote:
@@ -114,7 +117,10 @@ export class autoFolderNoteAndRenameSettingsRenderer {
                         .setPlaceholder("index")
                         .setValue(settings.indexFileName)
                         .onChange(async (value) => {
-                            settings.indexFileName = value.trim().replace(/\.md$/i, "") || "index";
+                            settings.indexFileName = safeNoteTitle(
+                                value.trim().replace(/\.md$/i, ""),
+                                "index",
+                            );
                             await this.plugin.saveSettings();
                             this.plugin.autoFolderRename?.refreshExplorerDecorations();
                         });
@@ -163,15 +169,17 @@ export class autoFolderNoteAndRenameSettingsRenderer {
                 }),
             );
 
-        new Setting(containerEl)
-            .setName("Sync folder & folder note renames")
-            .setDesc("Automatically keep folder and folder note names synchronized when either one is renamed.")
-            .addToggle((toggle) =>
-                toggle.setValue(settings.syncRename).onChange(async (value) => {
-                    settings.syncRename = value;
-                    await this.plugin.saveSettings();
-                }),
-            );
+        if (settings.storageMode === "inside-same-name") {
+            new Setting(containerEl)
+                .setName("Sync folder & folder note renames")
+                .setDesc("Automatically keep folder and folder note names synchronized when either one is renamed.")
+                .addToggle((toggle) =>
+                    toggle.setValue(settings.syncRename).onChange(async (value) => {
+                        settings.syncRename = value;
+                        await this.plugin.saveSettings();
+                    }),
+                );
+        }
 
         addVaultNotePickerSetting(containerEl, this.plugin.app, {
             name: "Folder note template",

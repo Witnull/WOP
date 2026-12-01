@@ -96,7 +96,7 @@ const EXE_FILTERS = [
 ];
 
 const MODEL_FILTERS = [
-    { name: "GGUF / GGML Models", extensions: ["gguf", "bin"] },
+    { name: "GGUF / GGML models", extensions: ["gguf", "bin"] },
     { name: "All files", extensions: ["*"] },
 ];
 
@@ -145,11 +145,12 @@ export function normalizeTranscribeSettings(
         enabled: data?.enabled ?? DEFAULT_TRANSCRIBE_SETTINGS.enabled,
         autoReopenCachedTranscript: data?.autoReopenCachedTranscript ?? DEFAULT_TRANSCRIBE_SETTINGS.autoReopenCachedTranscript,
         targetFolder: folder,
-        ytDlpPath: String(data?.ytDlpPath ?? DEFAULT_TRANSCRIBE_SETTINGS.ytDlpPath).trim() || "yt-dlp",
-        ffmpegPath: String(data?.ffmpegPath ?? DEFAULT_TRANSCRIBE_SETTINGS.ffmpegPath).trim() || "ffmpeg",
+        ytDlpPath: String(data?.ytDlpPath ?? DEFAULT_TRANSCRIBE_SETTINGS.ytDlpPath).trim() || DEFAULT_TRANSCRIBE_SETTINGS.ytDlpPath,
+        ffmpegPath: String(data?.ffmpegPath ?? DEFAULT_TRANSCRIBE_SETTINGS.ffmpegPath).trim() || DEFAULT_TRANSCRIBE_SETTINGS.ffmpegPath,
         sttEngine,
         whisperCliPath:
-            String(data?.whisperCliPath ?? DEFAULT_TRANSCRIBE_SETTINGS.whisperCliPath).trim() || "whisper-cli.exe",
+            String(data?.whisperCliPath ?? DEFAULT_TRANSCRIBE_SETTINGS.whisperCliPath).trim() ||
+            DEFAULT_TRANSCRIBE_SETTINGS.whisperCliPath,
         whisperModelPath: String(data?.whisperModelPath ?? "").trim(),
         whisperServerUrl:
             String(data?.whisperServerUrl ?? DEFAULT_TRANSCRIBE_SETTINGS.whisperServerUrl).trim() ||
@@ -158,17 +159,19 @@ export function normalizeTranscribeSettings(
         whisperParallelMode,
         fasterWhisperPythonPath:
             String(data?.fasterWhisperPythonPath ?? DEFAULT_TRANSCRIBE_SETTINGS.fasterWhisperPythonPath).trim() ||
-            "python",
+            DEFAULT_TRANSCRIBE_SETTINGS.fasterWhisperPythonPath,
         fasterWhisperModel:
             String(data?.fasterWhisperModel ?? DEFAULT_TRANSCRIBE_SETTINGS.fasterWhisperModel).trim() ||
-            "large-v3-turbo",
+            DEFAULT_TRANSCRIBE_SETTINGS.fasterWhisperModel,
         fasterWhisperComputeType: computeType,
         llmMode,
         llamaServerPath:
-            String(data?.llamaServerPath ?? DEFAULT_TRANSCRIBE_SETTINGS.llamaServerPath).trim() || "llama-server.exe",
+            String(data?.llamaServerPath ?? DEFAULT_TRANSCRIBE_SETTINGS.llamaServerPath).trim() ||
+            DEFAULT_TRANSCRIBE_SETTINGS.llamaServerPath,
         llamaServerAutoManage: data?.llamaServerAutoManage ?? DEFAULT_TRANSCRIBE_SETTINGS.llamaServerAutoManage,
         llamaCliPath:
-            String(data?.llamaCliPath ?? DEFAULT_TRANSCRIBE_SETTINGS.llamaCliPath).trim() || "llama-cli.exe",
+            String(data?.llamaCliPath ?? DEFAULT_TRANSCRIBE_SETTINGS.llamaCliPath).trim() ||
+            DEFAULT_TRANSCRIBE_SETTINGS.llamaCliPath,
         llamaModelPath: String(data?.llamaModelPath ?? "").trim(),
         llamaMtpMode,
         llamaMtpModelPath: String(data?.llamaMtpModelPath ?? "").trim(),
@@ -308,7 +311,7 @@ export class TranscribeSettingsRenderer {
             dialogTitle: "Select yt-dlp executable",
             filters: EXE_FILTERS,
             onChange: async (value) => {
-                cfg.ytDlpPath = value || "yt-dlp";
+                cfg.ytDlpPath = value || DEFAULT_TRANSCRIBE_SETTINGS.ytDlpPath;
                 await this.plugin.saveSettings();
             },
             onTest: () => testYtDlp(cfg),
@@ -322,17 +325,17 @@ export class TranscribeSettingsRenderer {
             dialogTitle: "Select ffmpeg executable",
             filters: EXE_FILTERS,
             onChange: async (value) => {
-                cfg.ffmpegPath = value || "ffmpeg";
+                cfg.ffmpegPath = value || DEFAULT_TRANSCRIBE_SETTINGS.ffmpegPath;
                 await this.plugin.saveSettings();
             },
             onTest: () => testFfmpeg(cfg),
         });
 
-        containerEl.createEl("h4", { text: "Speech-to-Text Engine" });
+        containerEl.createEl("h4", { text: "Speech-to-text engine" });
 
         new Setting(containerEl)
             .setName("STT backend")
-            .setDesc("Choose whisper.cpp (CLI or Server) or faster-whisper (CTranslate2).")
+            .setDesc("Choose whisper.cpp (CLI or server) or faster-whisper (CTranslate2).")
             .addDropdown((dropdown) =>
                 dropdown
                     .addOption("whisper-cli", "whisper.cpp (whisper-cli.exe)")
@@ -372,7 +375,7 @@ export class TranscribeSettingsRenderer {
                 dialogTitle: "Select whisper-cli executable",
                 filters: EXE_FILTERS,
                 onChange: async (value) => {
-                    cfg.whisperCliPath = value;
+                    cfg.whisperCliPath = value || DEFAULT_TRANSCRIBE_SETTINGS.whisperCliPath;
                     await this.plugin.saveSettings();
                 },
                 onTest: () => testWhisperCli(cfg),
@@ -399,7 +402,7 @@ export class TranscribeSettingsRenderer {
                         .setPlaceholder("http://127.0.0.1:8081/inference")
                         .setValue(cfg.whisperServerUrl)
                         .onChange(async (value) => {
-                            cfg.whisperServerUrl = value.trim();
+                            cfg.whisperServerUrl = value.trim() || DEFAULT_TRANSCRIBE_SETTINGS.whisperServerUrl;
                             await this.plugin.saveSettings();
                         });
                 })
@@ -417,7 +420,7 @@ export class TranscribeSettingsRenderer {
                 dialogTitle: "Select Python executable",
                 filters: EXE_FILTERS,
                 onChange: async (value) => {
-                    cfg.fasterWhisperPythonPath = value || "python";
+                    cfg.fasterWhisperPythonPath = value || DEFAULT_TRANSCRIBE_SETTINGS.fasterWhisperPythonPath;
                     await this.plugin.saveSettings();
                 },
                 onTest: () => testFasterWhisper(cfg),
@@ -430,7 +433,7 @@ export class TranscribeSettingsRenderer {
                         .setPlaceholder("large-v3-turbo")
                         .setValue(cfg.fasterWhisperModel)
                         .onChange(async (value) => {
-                            cfg.fasterWhisperModel = value.trim() || "large-v3-turbo";
+                            cfg.fasterWhisperModel = value.trim() || DEFAULT_TRANSCRIBE_SETTINGS.fasterWhisperModel;
                             await this.plugin.saveSettings();
                         }),
                 );
@@ -463,7 +466,7 @@ export class TranscribeSettingsRenderer {
                     }),
             );
 
-        containerEl.createEl("h4", { text: "Highlighting Engine (llama.cpp)" });
+        containerEl.createEl("h4", { text: "Highlighting engine (llama.cpp)" });
 
         new Setting(containerEl)
             .setName("llama.cpp execution mode")
@@ -481,20 +484,6 @@ export class TranscribeSettingsRenderer {
             );
 
         if (cfg.llmMode === "llama-server") {
-            this.addFileBrowseSetting(containerEl, {
-                name: "llama-server executable path",
-                desc: "Path to llama-server.exe. Loaded at max GPU layers after Whisper finishes and killed immediately after.",
-                placeholder: "C:\\path\\to\\llama-server.exe",
-                value: cfg.llamaServerPath,
-                dialogTitle: "Select llama-server executable",
-                filters: EXE_FILTERS,
-                onChange: async (value) => {
-                    cfg.llamaServerPath = value;
-                    await this.plugin.saveSettings();
-                },
-                onTest: () => testLlamaServer(cfg),
-            });
-
             new Setting(containerEl)
                 .setName("Auto-start & unload llama-server per job")
                 .setDesc("Start llama-server.exe only after Whisper unloads, then terminate its process tree when highlighting completes.")
@@ -502,10 +491,27 @@ export class TranscribeSettingsRenderer {
                     toggle.setValue(cfg.llamaServerAutoManage).onChange(async (value) => {
                         cfg.llamaServerAutoManage = value;
                         await this.plugin.saveSettings();
+                        rerender();
                     }),
                 );
 
-            new Setting(containerEl)
+            if (cfg.llamaServerAutoManage) {
+                this.addFileBrowseSetting(containerEl, {
+                    name: "llama-server executable path",
+                    desc: "Path to llama-server.exe. Loaded at max GPU layers after Whisper finishes and killed immediately after.",
+                    placeholder: "C:\\path\\to\\llama-server.exe",
+                    value: cfg.llamaServerPath,
+                    dialogTitle: "Select llama-server executable",
+                    filters: EXE_FILTERS,
+                    onChange: async (value) => {
+                        cfg.llamaServerPath = value || DEFAULT_TRANSCRIBE_SETTINGS.llamaServerPath;
+                        await this.plugin.saveSettings();
+                    },
+                    onTest: () => testLlamaServer(cfg),
+                });
+            }
+
+            const urlSetting = new Setting(containerEl)
                 .setName("llama-server base URL")
                 .setDesc("Host and port bound when auto-started (or used directly if auto-manage is off).")
                 .addText((text) => {
@@ -514,10 +520,19 @@ export class TranscribeSettingsRenderer {
                         .setPlaceholder("http://127.0.0.1:8080")
                         .setValue(cfg.llamaServerUrl)
                         .onChange(async (value) => {
-                            cfg.llamaServerUrl = value.trim().replace(/\/+$/, "");
+                            cfg.llamaServerUrl =
+                                value.trim().replace(/\/+$/, "") || DEFAULT_TRANSCRIBE_SETTINGS.llamaServerUrl;
                             await this.plugin.saveSettings();
                         });
                 });
+
+            if (!cfg.llamaServerAutoManage) {
+                urlSetting.addButton((btn) =>
+                    btn.setButtonText("Test").onClick(() => {
+                        this.runTestWithButton(btn.buttonEl, () => testLlamaServer(cfg));
+                    }),
+                );
+            }
         } else {
             this.addFileBrowseSetting(containerEl, {
                 name: "llama-cli executable path",
@@ -526,27 +541,29 @@ export class TranscribeSettingsRenderer {
                 dialogTitle: "Select llama-cli executable",
                 filters: EXE_FILTERS,
                 onChange: async (value) => {
-                    cfg.llamaCliPath = value;
+                    cfg.llamaCliPath = value || DEFAULT_TRANSCRIBE_SETTINGS.llamaCliPath;
                     await this.plugin.saveSettings();
                 },
                 onTest: () => testLlamaCli(cfg),
             });
         }
 
-        this.addFileBrowseSetting(containerEl, {
-            name: "Main GGUF model path",
-            desc: "Path to the GGUF model used by llama-server / llama-cli.",
-            placeholder: "C:\\models\\model-q4_k_m.gguf",
-            value: cfg.llamaModelPath,
-            dialogTitle: "Select main GGUF model",
-            filters: MODEL_FILTERS,
-            onChange: async (value) => {
-                cfg.llamaModelPath = value;
-                await this.plugin.saveSettings();
-            },
-        });
+        if (cfg.llmMode === "llama-cli" || cfg.llamaServerAutoManage) {
+            this.addFileBrowseSetting(containerEl, {
+                name: "Main GGUF model path",
+                desc: "Path to the GGUF model used by llama-server / llama-cli.",
+                placeholder: "C:\\models\\model-q4_k_m.gguf",
+                value: cfg.llamaModelPath,
+                dialogTitle: "Select main GGUF model",
+                filters: MODEL_FILTERS,
+                onChange: async (value) => {
+                    cfg.llamaModelPath = value;
+                    await this.plugin.saveSettings();
+                },
+            });
+        }
 
-        if (cfg.llmMode === "llama-server") {
+        if (cfg.llmMode === "llama-server" && cfg.llamaServerAutoManage) {
             new Setting(containerEl)
                 .setName("MTP (multi-token prediction) mode")
                 .setDesc("Choose whether MTP weights are built into the main GGUF or loaded from a separate GGUF file.")

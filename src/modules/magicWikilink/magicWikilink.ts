@@ -33,6 +33,10 @@ interface WikilinkSuggestionItem {
     path: string;
 }
 
+const LEADING_PUNCTUATION_RE = /^[("'“‘«„*_~={]+/;
+const URL_TOKEN_RE = /^(?:https?:\/\/|www\.|mailto:)/i;
+const SPECIAL_CHAR_RE = /[`[\]<>]/;
+
 function sanitizeNoteTitle(input: string): string {
     return safeNoteTitle(input, "");
 }
@@ -57,13 +61,36 @@ class MagicWikilinkSuggest extends EditorSuggest<WikilinkSuggestionItem> {
         const line = editor.getLine(cursor.line);
         const typed = line.substring(0, cursor.ch);
         if (isInsideLink(typed)) return null;
-        const tokenStart = typed.search(/[^\s]+$/);
+        let tokenStart = typed.search(/[^\s]+$/);
         if (tokenStart < 0) {
             return null;
         }
 
+        const rawToken = typed.substring(tokenStart);
+        if (
+            rawToken.startsWith("[[") ||
+            rawToken.includes("]") ||
+            rawToken.startsWith("#") ||
+            rawToken.startsWith("/") ||
+            URL_TOKEN_RE.test(rawToken)
+        ) {
+            return null;
+        }
+
+        const leadingMatch = rawToken.match(LEADING_PUNCTUATION_RE);
+        if (leadingMatch) {
+            tokenStart += leadingMatch[0].length;
+        }
+
         const token = typed.substring(tokenStart);
-        if (token.startsWith("[[") || token.includes("]")) {
+        if (
+            !token ||
+            token.startsWith("[[") ||
+            token.includes("]") ||
+            token.startsWith("#") ||
+            token.startsWith("/") ||
+            URL_TOKEN_RE.test(token)
+        ) {
             return null;
         }
         if (token.length < settings.minCharsForSuggest) {
@@ -146,11 +173,13 @@ export class MagicWikilinkModule {
     }
 
     private onEditorChange(editor: Editor, source: TFile | null): void {
+        const cfg = this.plugin.settings.magicWikilink;
+        if (!cfg.enabled || !cfg.autoConvertOnBoundary) return;
+        if (this.applyingAutoReplace) return;
         const current = editor.getValue();
         const previous = this.previousText.get(editor);
         this.previousText.set(editor, current);
-        const cfg = this.plugin.settings.magicWikilink;
-        if (this.applyingAutoReplace || !cfg.enabled || !cfg.autoConvertOnBoundary || previous === undefined) return;
+        if (previous === undefined) return;
         const cursor = editor.getCursor();
         const offset = editor.posToOffset(cursor);
         const boundary = current[offset - 1] ?? "";
@@ -160,12 +189,26 @@ export class MagicWikilinkModule {
         const end = editor.offsetToPos(offset - 1);
         if (isInsideCode(editor, end)) return;
         const prefix = editor.getLine(end.line).slice(0, end.ch);
-        if (isInsideLink(prefix) || /[`\[\]<>]/.test(prefix.slice(prefix.lastIndexOf(" ") + 1))) return;
+        if (isInsideLink(prefix)) return;
         const matches = this.plugin.app.vault.getMarkdownFiles().filter((file) => {
             const start = prefix.length - file.basename.length;
-            return file !== source && file.basename.length >= cfg.minCharsForSuggest && start >= 0
-                && prefix.slice(start).toLowerCase() === file.basename.toLowerCase()
-                && (start === 0 || /\s/.test(prefix[start - 1]!));
+            if (file === source || file.basename.length < cfg.minCharsForSuggest || start < 0) {
+                return false;
+            }
+            const candidateSpan = prefix.slice(start);
+            if (candidateSpan.toLowerCase() !== file.basename.toLowerCase()) {
+                return false;
+            }
+            if (SPECIAL_CHAR_RE.test(candidateSpan)) {
+                return false;
+            }
+            if (start > 0) {
+                const prevChar = prefix[start - 1]!;
+                if (!/\s/.test(prevChar) || SPECIAL_CHAR_RE.test(prevChar)) {
+                    return false;
+                }
+            }
+            return true;
         }).sort((a, b) => b.basename.length - a.basename.length);
         const file = matches[0];
         // Duplicate titles are ambiguous; let the user choose from suggestions.
@@ -206,7 +249,8 @@ export class MagicWikilinkModule {
     }
 
     private async createNoteAndReplaceSelection(editor: Editor, selectedText: string, source: TFile | null): Promise<void> {
-        if (editor.getSelection().trim() !== selectedText) return;
+        const rawSelection = editor.getSelection();
+        if (rawSelection.trim() !== selectedText) return;
         const from = editor.getCursor("from");
         const to = editor.getCursor("to");
         const snapshot = editor.getValue();
@@ -217,17 +261,31 @@ export class MagicWikilinkModule {
         }
 
         const existing = this.findNoteByTitle(title);
-        const noteFile = existing ?? (await this.createNoteFromTitle(title, source));
-        if (!noteFile) {
+        const createdResult = existing
+            ? { file: existing, created: false }
+            : await this.createNoteFromTitle(title, source);
+        if (!createdResult) {
             return;
         }
 
+        const { file: noteFile, created } = createdResult;
         if (editor.getValue() !== snapshot) {
-            new Notice("Note created. The selection changed, so no text was replaced.");
+            new Notice(
+                created
+                    ? "Note created. The selection changed, so no text was replaced."
+                    : "Existing note found. The selection changed, so no text was replaced.",
+            );
             return;
         }
+        const leadingWhitespace = rawSelection.match(/^\s*/)?.[0] ?? "";
+        const trailingWhitespace = rawSelection.match(/\s*$/)?.[0] ?? "";
         const target = this.plugin.app.metadataCache.fileToLinktext(noteFile, source?.path ?? "", true);
-        editor.replaceRange(`[[${target}]]`, from, to);
+        editor.replaceRange(`${leadingWhitespace}[[${target}]]${trailingWhitespace}`, from, to);
+        new Notice(
+            created
+                ? `Created note "${noteFile.basename}" and linked it.`
+                : `Linked existing note "${noteFile.basename}".`,
+        );
     }
 
     private findNoteByTitle(title: string): TFile | null {
@@ -238,17 +296,21 @@ export class MagicWikilinkModule {
         return exact ?? null;
     }
 
-    private async createNoteFromTitle(title: string, source: TFile | null): Promise<TFile | null> {
+    private async createNoteFromTitle(
+        title: string,
+        source: TFile | null,
+    ): Promise<{ file: TFile; created: boolean } | null> {
         const folder = await ensureVaultFolder(this.plugin.app.vault, this.resolveTargetFolderFromSourceNote(source));
 
         const path = folder ? normalizePath(`${folder}/${title}.md`) : normalizePath(`${title}.md`);
         const already = this.plugin.app.vault.getAbstractFileByPath(path);
         if (already instanceof TFile) {
-            return already;
+            return { file: already, created: false };
         }
 
         const content = `# ${title}\n\n`;
-        return this.plugin.app.vault.create(path, content);
+        const file = await this.plugin.app.vault.create(path, content);
+        return { file, created: true };
     }
 
     private resolveTargetFolderFromSourceNote(active: TFile | null): string {

@@ -56,13 +56,24 @@ export class MagicWikilinkSettingsRenderer {
         this.plugin = plugin;
     }
 
-    render(containerEl: HTMLElement): void {
+    render(containerEl: HTMLElement, onStatusChange?: () => void): void {
         new Setting(containerEl)
             .setName("Enable magic wikilink")
             .setDesc("Turn wikilink autocomplete on or off.")
             .addToggle((toggle) =>
                 toggle.setValue(this.plugin.settings.magicWikilink.enabled).onChange(async (value) => {
                     this.plugin.settings.magicWikilink.enabled = value;
+                    await this.plugin.saveSettings();
+                    onStatusChange?.();
+                }),
+            );
+
+        new Setting(containerEl)
+            .setName("Auto-convert on word boundary")
+            .setDesc("Automatically convert matching note titles into wikilinks when typing a space or punctuation.")
+            .addToggle((toggle) =>
+                toggle.setValue(this.plugin.settings.magicWikilink.autoConvertOnBoundary).onChange(async (value) => {
+                    this.plugin.settings.magicWikilink.autoConvertOnBoundary = value;
                     await this.plugin.saveSettings();
                 }),
             );
@@ -78,9 +89,13 @@ export class MagicWikilinkSettingsRenderer {
                         if (!value.trim()) {
                             return;
                         }
+                        const num = Number(value);
+                        if (!Number.isFinite(num)) {
+                            return;
+                        }
                         const parsed = normalizeMagicWikilinkSettings({
                             ...this.plugin.settings.magicWikilink,
-                            minCharsForSuggest: Number(value),
+                            minCharsForSuggest: num,
                         });
                         this.plugin.settings.magicWikilink.minCharsForSuggest = parsed.minCharsForSuggest;
                         await this.plugin.saveSettings();
@@ -102,9 +117,13 @@ export class MagicWikilinkSettingsRenderer {
                         if (!value.trim()) {
                             return;
                         }
+                        const num = Number(value);
+                        if (!Number.isFinite(num)) {
+                            return;
+                        }
                         const parsed = normalizeMagicWikilinkSettings({
                             ...this.plugin.settings.magicWikilink,
-                            maxSuggestions: Number(value),
+                            maxSuggestions: num,
                         });
                         this.plugin.settings.magicWikilink.maxSuggestions = parsed.maxSuggestions;
                         await this.plugin.saveSettings();

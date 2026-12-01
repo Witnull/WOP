@@ -9,7 +9,8 @@ export interface TranscriptReviewViewState {
 
 export interface TranscriptReviewCallbacks {
     getPairedNoteLeaf: (notePath: string) => WorkspaceLeaf | null;
-    onPurgeJob: (jobId: string, cachePath: string) => Promise<void>;
+    onPurgeJob: (jobId: string, cachePath: string, notePath: string) => Promise<void>;
+    onUserClose?: (notePath: string) => void;
 }
 
 export class TranscriptReviewView extends ItemView {
@@ -18,6 +19,9 @@ export class TranscriptReviewView extends ItemView {
     private payload: CachedTranscriptPayload | null = null;
     private onlyHighlights = false;
     private floatingQuoteBtn: HTMLButtonElement | null = null;
+    private renderSeq = 0;
+    private isPurging = false;
+    private isDisallowedPopout = false;
 
     constructor(leaf: WorkspaceLeaf, callbacks: TranscriptReviewCallbacks) {
         super(leaf);
@@ -29,7 +33,7 @@ export class TranscriptReviewView extends ItemView {
     }
 
     getDisplayText(): string {
-        return this.payload?.title ? `Transcript: ${this.payload.title}` : "Transcript Review";
+        return this.payload?.title ? `Transcript: ${this.payload.title}` : "Transcript review";
     }
 
     getIcon(): string {
@@ -44,6 +48,12 @@ export class TranscriptReviewView extends ItemView {
                 cachePath: candidate.cachePath,
                 notePath: candidate.notePath,
             };
+            if (this.leaf.getRoot() !== this.app.workspace.rootSplit) {
+                this.isDisallowedPopout = true;
+                window.setTimeout(() => this.leaf.detach(), 0);
+                await super.setState(state, result);
+                return;
+            }
             await this.loadAndRender();
         }
         await super.setState(state, result);
@@ -54,36 +64,105 @@ export class TranscriptReviewView extends ItemView {
     }
 
     async onOpen(): Promise<void> {
+        if (this.leaf.getRoot() !== this.app.workspace.rootSplit) {
+            this.isDisallowedPopout = true;
+            window.setTimeout(() => this.leaf.detach(), 0);
+            return;
+        }
+
         this.registerDomEvent(this.contentEl, "mouseup", () => {
             this.handleSelectionQuoteButton();
         });
+
+        const doc = this.contentEl.ownerDocument;
+        this.registerDomEvent(doc, "mousedown", (evt: MouseEvent) => {
+            if (!this.floatingQuoteBtn) {
+                return;
+            }
+            const target = evt.target;
+            if (target instanceof Node && this.floatingQuoteBtn.contains(target)) {
+                return;
+            }
+            if (!(target instanceof Node) || !this.contentEl.contains(target)) {
+                this.removeFloatingQuoteBtn();
+            }
+        });
+
+        this.registerDomEvent(doc, "selectionchange", () => {
+            if (!this.floatingQuoteBtn) {
+                return;
+            }
+            const selection = doc.getSelection();
+            if (
+                !selection ||
+                selection.isCollapsed ||
+                selection.rangeCount === 0 ||
+                !this.contentEl.contains(selection.anchorNode)
+            ) {
+                this.removeFloatingQuoteBtn();
+            }
+        });
+
         if (this.viewState) {
             await this.loadAndRender();
         }
     }
 
     async onClose(): Promise<void> {
+        this.renderSeq += 1;
         this.removeFloatingQuoteBtn();
+        if (!this.isPurging && !this.isDisallowedPopout && this.viewState?.notePath) {
+            this.callbacks.onUserClose?.(this.viewState.notePath);
+        }
     }
 
     private async loadAndRender(): Promise<void> {
+        const seq = ++this.renderSeq;
         const container = this.contentEl;
+        this.removeFloatingQuoteBtn();
         container.empty();
         container.addClass("wop-tr-view");
 
         if (!this.viewState) {
+            this.payload = null;
             container.createDiv({ cls: "wop-tr-empty", text: "No transcript session loaded." });
             return;
         }
 
+        const cachePath = this.viewState.cachePath;
+        let loaded: CachedTranscriptPayload;
         try {
-            const raw = await this.app.vault.adapter.read(this.viewState.cachePath);
-            this.payload = JSON.parse(raw) as CachedTranscriptPayload;
+            const raw = await this.app.vault.adapter.read(cachePath);
+            loaded = JSON.parse(raw) as CachedTranscriptPayload;
         } catch {
+            if (seq !== this.renderSeq) {
+                return;
+            }
+            this.payload = null;
+            container.empty();
             container.createDiv({
                 cls: "wop-tr-empty",
                 text: "Transcript cache file was already purged or is unavailable.",
             });
+            return;
+        }
+
+        if (seq !== this.renderSeq) {
+            return;
+        }
+
+        this.payload = loaded;
+        this.renderFromPayload();
+    }
+
+    private renderFromPayload(): void {
+        const container = this.contentEl;
+        this.removeFloatingQuoteBtn();
+        container.empty();
+        container.addClass("wop-tr-view");
+
+        if (!this.payload) {
+            container.createDiv({ cls: "wop-tr-empty", text: "No transcript session loaded." });
             return;
         }
 
@@ -103,7 +182,7 @@ export class TranscriptReviewView extends ItemView {
         });
         filterBtn.addEventListener("click", () => {
             this.onlyHighlights = !this.onlyHighlights;
-            void this.loadAndRender();
+            this.renderFromPayload();
         });
 
         const listEl = container.createDiv({ cls: "wop-tr-segments" });
@@ -118,7 +197,7 @@ export class TranscriptReviewView extends ItemView {
         const footerEl = container.createDiv({ cls: "wop-tr-footer" });
         const purgeBtn = footerEl.createEl("button", {
             cls: "mod-warning wop-tr-purge-btn",
-            text: "Done & Discard Transcript",
+            text: "Done & discard transcript",
         });
         purgeBtn.addEventListener("click", () => {
             void this.completeAndPurge();
@@ -142,7 +221,7 @@ export class TranscriptReviewView extends ItemView {
             const btnRow = segEl.createDiv({ cls: "wop-tr-inline-actions" });
             const quoteBtn = btnRow.createEl("button", {
                 cls: "wop-tr-quote-btn",
-                text: "+ Quote to Note",
+                text: "+ Quote to note",
             });
             quoteBtn.addEventListener("click", (evt) => {
                 evt.stopPropagation();
@@ -154,7 +233,7 @@ export class TranscriptReviewView extends ItemView {
     private handleSelectionQuoteButton(): void {
         this.removeFloatingQuoteBtn();
         const selection = this.contentEl.ownerDocument.getSelection();
-        if (!selection || selection.isCollapsed) {
+        if (!selection || selection.isCollapsed || selection.rangeCount === 0) {
             return;
         }
         const selectedText = selection.toString().trim();
@@ -175,7 +254,7 @@ export class TranscriptReviewView extends ItemView {
 
         const btn = this.contentEl.createEl("button", {
             cls: "wop-tr-floating-quote-btn",
-            text: "+ Quote to Note",
+            text: "+ Quote to note",
         });
         const iconSpan = btn.createSpan({ cls: "wop-tr-btn-icon" });
         setIcon(iconSpan, "quote");
@@ -227,11 +306,17 @@ export class TranscriptReviewView extends ItemView {
     }
 
     private async completeAndPurge(): Promise<void> {
-        if (!this.viewState) {
+        if (!this.viewState || this.isPurging) {
             return;
         }
-        const { jobId, cachePath } = this.viewState;
-        await this.callbacks.onPurgeJob(jobId, cachePath);
-        this.leaf.detach();
+        this.isPurging = true;
+        const { jobId, cachePath, notePath } = this.viewState;
+        try {
+            await this.callbacks.onPurgeJob(jobId, cachePath, notePath);
+            this.leaf.detach();
+        } catch (err) {
+            this.isPurging = false;
+            new Notice(`Failed to purge transcript: ${err instanceof Error ? err.message : String(err)}`);
+        }
     }
 }

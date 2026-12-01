@@ -1,7 +1,9 @@
 import { App, Editor, EditorPosition, EditorSuggest, EditorSuggestTriggerInfo, Notice, TFile } from "obsidian";
-import { isInsideCode } from "../../utils/editorContext";
+import { isInsideCode, isInsideLink } from "../../utils/editorContext";
 import { vaultFolder } from "../../utils/vaultPaths";
 import type { TemplateCommandSettings } from "./settings";
+
+const MAX_TEMPLATE_SUGGESTIONS = 50;
 
 interface TemplatePluginApi {
     app: App;
@@ -30,16 +32,10 @@ function getDisplayName(file: TFile): string {
     return fileName.slice(0, Math.max(0, fileName.length - ext.length - 1));
 }
 
-// function normalizeTemplateFolder(folder: string): string {
-//     const cleaned = normalizePath((folder || "templates/").trim());
-//     if (cleaned.length === 0) {
-//         return "templates/";
-//     }
-//     return cleaned.endsWith("/") ? cleaned : `${cleaned}/`;
-// }
-
 export class TemplateCommandSuggest extends EditorSuggest<TemplateSuggestionItem> {
     private plugin: TemplatePluginApi;
+    private insertRequestId = 0;
+    private isInserting = false;
 
     constructor(plugin: TemplatePluginApi) {
         super(plugin.app);
@@ -48,7 +44,6 @@ export class TemplateCommandSuggest extends EditorSuggest<TemplateSuggestionItem
     register(): void {
         this.plugin.registerEditorSuggest(this);
     }
-
 
     onTrigger(cursor: EditorPosition, editor: Editor, _view: unknown): EditorSuggestTriggerInfo | null {
         if (!this.plugin.settings.templateCommand.enabled || isInsideCode(editor, cursor)) {
@@ -59,6 +54,9 @@ export class TemplateCommandSuggest extends EditorSuggest<TemplateSuggestionItem
         if (!trigger) return null;
         const line = editor.getLine(cursor.line);
         const typed = line.substring(0, cursor.ch);
+        if (isInsideLink(typed)) {
+            return null;
+        }
         const tokenStart = typed.search(/[^\s]+$/);
         if (tokenStart < 0) {
             return null;
@@ -66,6 +64,9 @@ export class TemplateCommandSuggest extends EditorSuggest<TemplateSuggestionItem
 
         const token = typed.substring(tokenStart);
         if (!token.startsWith(trigger)) {
+            return null;
+        }
+        if (trigger === "!" && token.startsWith("![")) {
             return null;
         }
 
@@ -94,11 +95,11 @@ export class TemplateCommandSuggest extends EditorSuggest<TemplateSuggestionItem
             }))
             .sort((a, b) => a.title.localeCompare(b.title));
 
-        if (!query) {
-            return items;
-        }
+        const filtered = query
+            ? items.filter((item) => item.title.toLowerCase().includes(query))
+            : items;
 
-        return items.filter((item) => item.title.toLowerCase().includes(query));
+        return filtered.slice(0, MAX_TEMPLATE_SUGGESTIONS);
     }
 
     renderSuggestion(item: TemplateSuggestionItem, el: HTMLElement): void {
@@ -111,24 +112,46 @@ export class TemplateCommandSuggest extends EditorSuggest<TemplateSuggestionItem
 
     selectSuggestion(item: TemplateSuggestionItem): void {
         const context = this.context;
-        if (!context?.editor) {
+        if (!context?.editor || this.isInserting) {
             return;
         }
 
-        void this.insertTemplate(context.editor, context, item.file).catch(() => {
-            new Notice("Could not read the template. The editor was left unchanged.");
+        const editor = context.editor;
+        const from = { line: context.start.line, ch: context.start.ch };
+        const to = { line: context.end.line, ch: context.end.ch };
+        const requestId = ++this.insertRequestId;
+        this.close();
+
+        void this.insertTemplate(editor, from, to, item.file, requestId).catch(() => {
+            if (this.insertRequestId === requestId) {
+                new Notice("Could not read the template. The editor was left unchanged.");
+            }
         });
     }
 
-    private async insertTemplate(editor: Editor, context: EditorSuggestTriggerInfo, file: TFile): Promise<void> {
-        const from = { line: context.start.line, ch: context.start.ch };
-        const to = { line: context.end.line, ch: context.end.ch };
-        const snapshot = editor.getValue();
-        const content = await this.plugin.app.vault.cachedRead(file);
-        if (editor.getValue() !== snapshot) {
-            new Notice("The editor changed while loading the template. Select it again to insert.");
-            return;
+    private async insertTemplate(
+        editor: Editor,
+        from: EditorPosition,
+        to: EditorPosition,
+        file: TFile,
+        requestId: number,
+    ): Promise<void> {
+        this.isInserting = true;
+        try {
+            const snapshot = editor.getValue();
+            const content = await this.plugin.app.vault.cachedRead(file);
+            if (this.insertRequestId !== requestId) {
+                return;
+            }
+            if (editor.getValue() !== snapshot) {
+                new Notice("The editor changed while loading the template. Select it again to insert.");
+                return;
+            }
+            editor.replaceRange(content, from, to);
+        } finally {
+            if (this.insertRequestId === requestId) {
+                this.isInserting = false;
+            }
         }
-        editor.replaceRange(content, from, to);
     }
 }

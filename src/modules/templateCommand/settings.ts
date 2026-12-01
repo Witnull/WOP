@@ -21,15 +21,21 @@ export const DEFAULT_TEMPLATE_COMMAND_SETTINGS: TemplateCommandSettings = {
     templateFolder: "templates/",
 };
 
+function firstCodePoint(value: string | undefined, fallback: string): string {
+    const trimmed = (value ?? "").trim();
+    if (!trimmed) {
+        return fallback;
+    }
+    return Array.from(trimmed)[0] ?? fallback;
+}
+
 export function normalizeTemplateCommandSettings(
     data: Partial<TemplateCommandSettings> | null | undefined,
 ): TemplateCommandSettings {
     const rawFolder = (data?.templateFolder ?? DEFAULT_TEMPLATE_COMMAND_SETTINGS.templateFolder).trim();
     return {
         enabled: data?.enabled ?? DEFAULT_TEMPLATE_COMMAND_SETTINGS.enabled,
-        trigger:
-            (data?.trigger ?? DEFAULT_TEMPLATE_COMMAND_SETTINGS.trigger).slice(0, 1) ||
-            DEFAULT_TEMPLATE_COMMAND_SETTINGS.trigger,
+        trigger: firstCodePoint(data?.trigger, DEFAULT_TEMPLATE_COMMAND_SETTINGS.trigger),
         templateFolder: rawFolder,
     };
 }
@@ -41,7 +47,7 @@ export class TemplateCommandSettingsRenderer {
         this.plugin = plugin;
     }
 
-    render(containerEl: HTMLElement): void {
+    render(containerEl: HTMLElement, onStatusChange?: () => void): void {
         new Setting(containerEl)
             .setName("Enable template command")
             .setDesc("Turn template command suggestions on or off.")
@@ -49,6 +55,7 @@ export class TemplateCommandSettingsRenderer {
                 toggle.setValue(this.plugin.settings.templateCommand.enabled).onChange(async (value) => {
                     this.plugin.settings.templateCommand.enabled = value;
                     await this.plugin.saveSettings();
+                    onStatusChange?.();
                 }),
             );
 
@@ -60,12 +67,20 @@ export class TemplateCommandSettingsRenderer {
                 text.setPlaceholder("!")
                     .setValue(this.plugin.settings.templateCommand.trigger)
                     .onChange(async (value) => {
-                        if (value.length > 1) {
-                            new Notice("Trigger symbol must be exactly 1 character.");
+                        if (!value.trim()) {
+                            if (value.length > 0) {
+                                text.setValue("");
+                                new Notice("Trigger symbol cannot be whitespace.");
+                            }
+                            return;
                         }
-                        const next = value.slice(0, 1);
+                        const chars = Array.from(value.trim());
+                        const next = chars[0] ?? "";
                         if (!next) {
                             return;
+                        }
+                        if (chars.length > 1) {
+                            new Notice("Trigger symbol must be exactly 1 character.");
                         }
                         if (value !== next) {
                             text.setValue(next);

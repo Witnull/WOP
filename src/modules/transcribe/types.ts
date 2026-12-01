@@ -22,6 +22,7 @@ export interface CachedTranscriptPayload {
     createdAt: number;
     sttEngine: string;
     llmEngine: string;
+    notePath?: string;
     segments: TranscriptSegment[];
 }
 

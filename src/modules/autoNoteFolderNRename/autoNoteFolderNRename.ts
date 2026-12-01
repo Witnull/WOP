@@ -24,6 +24,9 @@ const IMAGE_EXTENSIONS = new Set([
 ]);
 
 const FILE_EXPLORER_CONTAINER_SELECTOR = ".workspace-leaf-content[data-type='file-explorer']";
+const PENDING_OWNER_TTL_MS = 15_000;
+const LINK_WAIT_INTERVAL_MS = 50;
+const LINK_WAIT_MAX_ATTEMPTS = 12;
 
 type AttachmentPathFn = (
     this: Vault,
@@ -36,20 +39,34 @@ interface VaultPrototypeWithAttachmentPath {
     getAvailablePathForAttachments?: AttachmentPathFn;
 }
 
+interface PendingAttachmentOwner {
+    ownerPath: string;
+    timestamp: number;
+}
+
+interface TextReplacement {
+    start: number;
+    end: number;
+    replacement: string;
+}
+
 export class AutoNoteFolderNRenameModule {
     private destroyed = false;
     private patchedAttachmentPath?: AttachmentPathFn;
     private readonly processing = new Set<string>();
     private readonly reservedTargetPaths = new Set<string>();
-    /** Maps exact attachment path returned by getAvailablePathForAttachments -> owning note path. */
-    private readonly pendingOwnerByAttachmentPath = new Map<string, string>();
+    /** Maps exact attachment path returned by getAvailablePathForAttachments -> owning note + timestamp. */
+    private readonly pendingOwnerByAttachmentPath = new Map<string, PendingAttachmentOwner>();
     private readonly noteConversionLocks = new Map<string, Promise<TFile>>();
 
     private renameQueue: Promise<void> = Promise.resolve();
     private originalAttachmentPath?: AttachmentPathFn;
     private isSyncingRename = false;
     private explorerObserver: MutationObserver | null = null;
+    private observedContainers = new WeakSet<HTMLElement>();
     private decorationScheduled = false;
+    private decorationRafId: number | null = null;
+    private needsFullRefresh = false;
     private readonly pendingMutationRoots = new Set<HTMLElement>();
     private readonly boundExplorerClick = (evt: MouseEvent): void => this.handleExplorerClick(evt);
 
@@ -63,7 +80,7 @@ export class AutoNoteFolderNRenameModule {
             this.plugin.app.vault.on("create", (file) => {
                 void this.handleFileCreated(file);
                 if (file instanceof TFile || file instanceof TFolder) {
-                    this.scheduleDecorations();
+                    this.scheduleDecorations(true);
                 }
             }),
         );
@@ -72,13 +89,13 @@ export class AutoNoteFolderNRenameModule {
         this.plugin.registerEvent(
             this.plugin.app.vault.on("rename", (file, oldPath) => {
                 void this.handleVaultRename(file, oldPath);
-                this.scheduleDecorations();
+                this.scheduleDecorations(true);
             }),
         );
 
         this.plugin.registerEvent(
             this.plugin.app.vault.on("delete", () => {
-                this.scheduleDecorations();
+                this.scheduleDecorations(true);
             }),
         );
 
@@ -108,7 +125,7 @@ export class AutoNoteFolderNRenameModule {
                             .onClick(() => {
                                 void this.plugin.app.vault.trash(existingNote, true).then(() => {
                                     new Notice(`Deleted folder note for '${file.name}'.`);
-                                    this.scheduleDecorations();
+                                    this.scheduleDecorations(true);
                                 });
                             }),
                     );
@@ -138,6 +155,9 @@ export class AutoNoteFolderNRenameModule {
         });
 
         this.plugin.app.workspace.onLayoutReady(() => {
+            if (this.destroyed) {
+                return;
+            }
             this.refreshExplorerDecorations();
             this.startExplorerObserver();
         });
@@ -145,13 +165,20 @@ export class AutoNoteFolderNRenameModule {
         this.plugin.registerEvent(
             this.plugin.app.workspace.on("layout-change", () => {
                 this.startExplorerObserver();
-                this.scheduleDecorations();
+                this.scheduleDecorations(true);
             }),
         );
     }
 
     destroy(): void {
         this.destroyed = true;
+        if (this.decorationRafId !== null) {
+            window.cancelAnimationFrame(this.decorationRafId);
+            this.decorationRafId = null;
+        }
+        this.decorationScheduled = false;
+        this.needsFullRefresh = false;
+
         const vault = this.plugin.app.vault as unknown as VaultPrototypeWithAttachmentPath;
         if (vault.getAvailablePathForAttachments === this.patchedAttachmentPath) {
             vault.getAvailablePathForAttachments = this.originalAttachmentPath;
@@ -160,6 +187,7 @@ export class AutoNoteFolderNRenameModule {
         this.pendingMutationRoots.clear();
         this.explorerObserver?.disconnect();
         this.explorerObserver = null;
+        this.observedContainers = new WeakSet<HTMLElement>();
         this.clearExplorerDecorations();
         this.processing.clear();
         this.reservedTargetPaths.clear();
@@ -223,41 +251,73 @@ export class AutoNoteFolderNRenameModule {
     }
 
     private startExplorerObserver(): void {
-        if (this.explorerObserver) {
+        if (this.destroyed) {
             return;
         }
         const containers = document.querySelectorAll<HTMLElement>(FILE_EXPLORER_CONTAINER_SELECTOR);
         if (containers.length === 0) {
             return;
         }
-        this.explorerObserver = new MutationObserver((mutations) => {
-            let hasElementAdded = false;
-            for (const m of mutations) {
-                for (let i = 0; i < m.addedNodes.length; i += 1) {
-                    const node = m.addedNodes[i];
-                    if (node instanceof HTMLElement) {
-                        this.pendingMutationRoots.add(node);
-                        hasElementAdded = true;
+        if (!this.explorerObserver) {
+            this.explorerObserver = new MutationObserver((mutations) => {
+                let hasRelevantMutation = false;
+                for (const m of mutations) {
+                    if (m.type === "attributes") {
+                        if (m.target instanceof HTMLElement) {
+                            this.pendingMutationRoots.add(m.target);
+                            hasRelevantMutation = true;
+                        }
+                        continue;
+                    }
+                    for (let i = 0; i < m.addedNodes.length; i += 1) {
+                        const node = m.addedNodes[i];
+                        if (node instanceof HTMLElement) {
+                            this.pendingMutationRoots.add(node);
+                            hasRelevantMutation = true;
+                        }
                     }
                 }
-            }
-            if (hasElementAdded) {
-                this.scheduleDecorations();
-            }
-        });
+                if (hasRelevantMutation) {
+                    this.scheduleDecorations(false);
+                }
+            });
+        }
         containers.forEach((c) => {
-            this.explorerObserver?.observe(c, { childList: true, subtree: true });
+            if (!this.observedContainers.has(c)) {
+                this.explorerObserver?.observe(c, {
+                    childList: true,
+                    subtree: true,
+                    attributes: true,
+                    attributeFilter: ["data-path"],
+                });
+                this.observedContainers.add(c);
+            }
         });
     }
 
-    private scheduleDecorations(): void {
+    private scheduleDecorations(fullRefresh = false): void {
+        if (this.destroyed) {
+            return;
+        }
+        if (fullRefresh) {
+            this.needsFullRefresh = true;
+        }
         if (this.decorationScheduled) {
             return;
         }
         this.decorationScheduled = true;
-        window.requestAnimationFrame(() => {
+        this.decorationRafId = window.requestAnimationFrame(() => {
+            this.decorationRafId = null;
             this.decorationScheduled = false;
-            if (this.pendingMutationRoots.size > 0) {
+            if (this.destroyed) {
+                return;
+            }
+            const shouldFullRefresh = this.needsFullRefresh;
+            this.needsFullRefresh = false;
+            if (shouldFullRefresh) {
+                this.pendingMutationRoots.clear();
+                this.refreshExplorerDecorations();
+            } else if (this.pendingMutationRoots.size > 0) {
                 const roots = Array.from(this.pendingMutationRoots);
                 this.pendingMutationRoots.clear();
                 this.decorateSubtrees(roots);
@@ -321,28 +381,77 @@ export class AutoNoteFolderNRenameModule {
 
     // ===== Folder Note Core Helpers =====
 
+    private getSanitizedIndexFileName(): string {
+        const raw = String(this.plugin.settings.autoFolderNoteAndRename.indexFileName ?? "index")
+            .trim()
+            .replace(/\.md$/i, "");
+        return safeNoteTitle(raw, "index");
+    }
+
     private getExpectedFolderNotePath(folder: TFolder): string {
         const cfg = this.plugin.settings.autoFolderNoteAndRename;
-        const baseName = cfg.storageMode === "inside-index" ? cfg.indexFileName || "index" : folder.name;
+        const baseName = cfg.storageMode === "inside-index" ? this.getSanitizedIndexFileName() : folder.name;
         return normalizePath(`${folder.path}/${baseName}.md`);
     }
 
     private getFolderNote(folder: TFolder): TFile | null {
+        const cfg = this.plugin.settings.autoFolderNoteAndRename;
+        if (cfg.storageMode === "inside-index") {
+            const expectedLower = this.getSanitizedIndexFileName().toLowerCase();
+            for (const child of folder.children) {
+                if (
+                    child instanceof TFile &&
+                    child.extension.toLowerCase() === "md" &&
+                    child.basename.toLowerCase() === expectedLower
+                ) {
+                    return child;
+                }
+            }
+            return null;
+        }
         const target = this.getExpectedFolderNotePath(folder);
         const found = this.plugin.app.vault.getAbstractFileByPath(target);
         return found instanceof TFile ? found : null;
     }
 
     private isFolderNoteFile(file: TFile): boolean {
+        if (file.extension.toLowerCase() !== "md") {
+            return false;
+        }
         const parent = file.parent;
         if (!parent || parent.isRoot()) {
             return false;
         }
         const cfg = this.plugin.settings.autoFolderNoteAndRename;
         if (cfg.storageMode === "inside-index") {
-            return file.basename.toLowerCase() === (cfg.indexFileName || "index").toLowerCase();
+            return file.basename.toLowerCase() === this.getSanitizedIndexFileName().toLowerCase();
         }
         return file.basename === parent.name;
+    }
+
+    private isInsideAttachmentsFolder(folder: TFolder): boolean {
+        return folder.path
+            .split("/")
+            .some((segment) => segment.toLowerCase() === "attachments");
+    }
+
+    private async buildInitialFolderNoteContent(folder: TFolder): Promise<string> {
+        let initialContent = `# ${folder.name}\n\n`;
+        const templatePath = this.plugin.settings.autoFolderNoteAndRename.folderNoteTemplatePath;
+        if (templatePath) {
+            const tplFile = this.plugin.app.vault.getAbstractFileByPath(normalizePath(templatePath));
+            if (tplFile instanceof TFile) {
+                try {
+                    const tplRaw = await this.plugin.app.vault.cachedRead(tplFile);
+                    initialContent = tplRaw
+                        .replace(/\{\{title\}\}/gi, folder.name)
+                        .replace(/\{\{date\}\}/gi, moment().format("YYYY-MM-DD"));
+                } catch {
+                    // Fallback to default heading.
+                }
+            }
+        }
+        return initialContent;
     }
 
     private handleExplorerClick(evt: MouseEvent): void {
@@ -350,7 +459,7 @@ export class AutoNoteFolderNRenameModule {
         if (!cfg.enabled) {
             return;
         }
-        if (evt.button !== 0) {
+        if (evt.button !== 0 || evt.shiftKey || evt.altKey) {
             return;
         }
 
@@ -359,8 +468,8 @@ export class AutoNoteFolderNRenameModule {
             return;
         }
 
-        // Never hijack clicks on the expand/collapse chevron arrow!
-        if (target.closest(".nav-folder-collapse-indicator")) {
+        // Never hijack inline rename inputs or clicks on the expand/collapse chevron arrow.
+        if (target.closest("[contenteditable='true'], .is-being-renamed, .nav-folder-collapse-indicator")) {
             return;
         }
 
@@ -419,45 +528,40 @@ export class AutoNoteFolderNRenameModule {
         }
 
         const notePath = this.getExpectedFolderNotePath(folder);
-        let initialContent = `# ${folder.name}\n\n`;
-
-        const templatePath = this.plugin.settings.autoFolderNoteAndRename.folderNoteTemplatePath;
-        if (templatePath) {
-            const tplFile = this.plugin.app.vault.getAbstractFileByPath(normalizePath(templatePath));
-            if (tplFile instanceof TFile) {
-                try {
-                    const tplRaw = await this.plugin.app.vault.cachedRead(tplFile);
-                    initialContent = tplRaw
-                        .replace(/\{\{title\}\}/gi, folder.name)
-                        .replace(/\{\{date\}\}/gi, moment().format("YYYY-MM-DD"));
-                } catch {
-                    // Fallback to default heading.
-                }
-            }
-        }
+        const initialContent = await this.buildInitialFolderNoteContent(folder);
 
         const created = await this.plugin.app.vault.create(notePath, initialContent);
-        this.scheduleDecorations();
+        this.scheduleDecorations(true);
         await this.openFolderNote(created, newTab);
         return created;
     }
 
     private async createFolderNotesForAllFolders(): Promise<void> {
+        const cfg = this.plugin.settings.autoFolderNoteAndRename;
+        if (!cfg.enabled) {
+            new Notice("Folder notes module is disabled.");
+            return;
+        }
+
         let createdCount = 0;
         const folders = this.plugin.app.vault
             .getAllLoadedFiles()
             .filter((f): f is TFolder => f instanceof TFolder && !f.isRoot());
 
         for (const folder of folders) {
-            if (folder.name === "Attachments" || this.getFolderNote(folder)) {
+            if (this.isInsideAttachmentsFolder(folder) || this.getFolderNote(folder)) {
                 continue;
             }
             const notePath = this.getExpectedFolderNotePath(folder);
-            await this.plugin.app.vault.create(notePath, `# ${folder.name}\n\n`);
+            if (this.plugin.app.vault.getAbstractFileByPath(notePath)) {
+                continue;
+            }
+            const initialContent = await this.buildInitialFolderNoteContent(folder);
+            await this.plugin.app.vault.create(notePath, initialContent);
             createdCount += 1;
         }
 
-        this.scheduleDecorations();
+        this.scheduleDecorations(true);
         new Notice(`Created ${createdCount} folder note${createdCount === 1 ? "" : "s"}.`);
     }
 
@@ -509,6 +613,14 @@ export class AutoNoteFolderNRenameModule {
 
     // ===== Multi-Image Paste & Rename (Multi-File Safe) =====
 
+    private prunePendingOwners(now = Date.now()): void {
+        for (const [path, entry] of this.pendingOwnerByAttachmentPath.entries()) {
+            if (now - entry.timestamp > PENDING_OWNER_TTL_MS) {
+                this.pendingOwnerByAttachmentPath.delete(path);
+            }
+        }
+    }
+
     private patchAttachmentPath(): void {
         const self = this;
         const vaultProto = this.plugin.app.vault as unknown as VaultPrototypeWithAttachmentPath;
@@ -540,7 +652,12 @@ export class AutoNoteFolderNRenameModule {
 
             const resolvedPath = await original.call(this, filename, extension, ownerNote);
             if (!self.destroyed && settings.enabled && ownerNote && IMAGE_EXTENSIONS.has(extension.toLowerCase())) {
-                self.pendingOwnerByAttachmentPath.set(normalizePath(resolvedPath), ownerNote.path);
+                const now = Date.now();
+                self.prunePendingOwners(now);
+                self.pendingOwnerByAttachmentPath.set(normalizePath(resolvedPath), {
+                    ownerPath: ownerNote.path,
+                    timestamp: now,
+                });
             }
             return resolvedPath;
         };
@@ -578,13 +695,17 @@ export class AutoNoteFolderNRenameModule {
             return;
         }
 
-        // Resolve the EXACT owning note mapped during getAvailablePathForAttachments (multi-file safe).
-        const mappedOwnerPath = this.pendingOwnerByAttachmentPath.get(normalizedPath);
-        if (mappedOwnerPath) {
-            this.pendingOwnerByAttachmentPath.delete(normalizedPath);
-        }
+        const now = Date.now();
+        this.prunePendingOwners(now);
 
-        const note = this.resolveOwnerNote(mappedOwnerPath);
+        // Only process images explicitly tracked during getAvailablePathForAttachments.
+        const pendingOwner = this.pendingOwnerByAttachmentPath.get(normalizedPath);
+        if (!pendingOwner) {
+            return;
+        }
+        this.pendingOwnerByAttachmentPath.delete(normalizedPath);
+
+        const note = this.resolveOwnerNote(pendingOwner.ownerPath);
         if (!note) {
             return;
         }
@@ -604,15 +725,9 @@ export class AutoNoteFolderNRenameModule {
             });
     }
 
-    private resolveOwnerNote(ownerPath?: string): TFile | null {
-        if (ownerPath) {
-            const mapped = this.plugin.app.vault.getAbstractFileByPath(ownerPath);
-            if (mapped instanceof TFile) {
-                return mapped;
-            }
-        }
-        const active = this.plugin.app.workspace.getActiveFile();
-        return active instanceof TFile && active.extension === "md" ? active : null;
+    private resolveOwnerNote(ownerPath: string): TFile | null {
+        const mapped = this.plugin.app.vault.getAbstractFileByPath(ownerPath);
+        return mapped instanceof TFile && mapped.extension === "md" ? mapped : null;
     }
 
     private getAttachmentsFolderPath(note: TFile): string {
@@ -623,9 +738,194 @@ export class AutoNoteFolderNRenameModule {
         return normalizePath(`${parent.path}/Attachments`);
     }
 
+    private getRelativePathFromNote(note: TFile, targetPath: string): string | null {
+        const parentPath = note.parent && !note.parent.isRoot() ? note.parent.path : "";
+        if (!parentPath) {
+            return null;
+        }
+        const prefix = `${parentPath}/`;
+        return targetPath.startsWith(prefix) ? targetPath.slice(prefix.length) : null;
+    }
+
+    private normalizeLinkTarget(rawTarget: string): string {
+        let cleaned = rawTarget.trim();
+        if (cleaned.startsWith("<") && cleaned.endsWith(">")) {
+            cleaned = cleaned.slice(1, -1).trim();
+        }
+        try {
+            cleaned = decodeURIComponent(cleaned);
+        } catch {
+            // Keep raw string if URI decoding fails.
+        }
+        cleaned = cleaned.replace(/^\.\//, "").replace(/^\//, "");
+        return normalizePath(cleaned);
+    }
+
+    private matchesImageTarget(
+        rawTarget: string,
+        oldPath: string,
+        oldRelPath: string | null,
+        oldName: string,
+        newPath?: string,
+        newRelPath?: string | null,
+    ): boolean {
+        const normalized = this.normalizeLinkTarget(rawTarget).toLowerCase();
+        if (!normalized) {
+            return false;
+        }
+        if (newPath) {
+            const newPathLower = newPath.toLowerCase();
+            const newRelLower = newRelPath?.toLowerCase() ?? null;
+            if (
+                (normalized === newPathLower || (newRelLower !== null && normalized === newRelLower)) &&
+                normalized !== oldPath.toLowerCase()
+            ) {
+                return false;
+            }
+        }
+        if (normalized === oldPath.toLowerCase()) {
+            return true;
+        }
+        if (oldRelPath !== null && normalized === oldRelPath.toLowerCase()) {
+            return true;
+        }
+        return normalized === oldName.toLowerCase();
+    }
+
+    private collectImageLinkReplacements(
+        content: string,
+        note: TFile,
+        oldPath: string,
+        oldName: string,
+        newFile: TFile,
+        newLink: string,
+    ): TextReplacement[] {
+        const oldRelPath = this.getRelativePathFromNote(note, oldPath);
+        const newPath = normalizePath(newFile.path);
+        const newRelPath = this.getRelativePathFromNote(note, newPath);
+
+        const wikiTargetMatch = newLink.match(/^!?\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]$/);
+        const newWikiTarget = wikiTargetMatch?.[1] ?? (newRelPath ?? newPath);
+
+        const mdTargetMatch = newLink.match(/^!?\[[^\]]*\]\((<[^>]+>|[^)\s]+)(?:[^)]*)\)$/);
+        const newMdTarget = mdTargetMatch?.[1] ?? encodeURI(newRelPath ?? newPath);
+
+        const replacements: TextReplacement[] = [];
+
+        // 1. Wikilinks and embeds: ![[path#subpath|300]] or [[path|alias]]
+        const wikiRegex = /(!?)\[\[([^\]|#]+)((?:#[^\]|]*)?)((?:\|[^\]]*)?)\]\]/g;
+        let match: RegExpExecArray | null;
+        while ((match = wikiRegex.exec(content)) !== null) {
+            const [full, bang = "", target = "", subpath = "", alias = ""] = match;
+            if (this.matchesImageTarget(target, oldPath, oldRelPath, oldName, newPath, newRelPath)) {
+                const updated = `${bang}[[${newWikiTarget}${subpath}${alias}]]`;
+                if (updated !== full) {
+                    replacements.push({
+                        start: match.index,
+                        end: match.index + full.length,
+                        replacement: updated,
+                    });
+                }
+            }
+        }
+
+        // 2. Standard Markdown links and embeds: ![alt|300](path "title")
+        const mdRegex = /(!?\[[^\]]*\])\((<[^>]+>|[^)\s]+)([^)]*)\)/g;
+        while ((match = mdRegex.exec(content)) !== null) {
+            const [full, label = "", target = "", rest = ""] = match;
+            if (this.matchesImageTarget(target, oldPath, oldRelPath, oldName, newPath, newRelPath)) {
+                const updated = `${label}(${newMdTarget}${rest})`;
+                if (updated !== full) {
+                    replacements.push({
+                        start: match.index,
+                        end: match.index + full.length,
+                        replacement: updated,
+                    });
+                }
+            }
+        }
+
+        return replacements;
+    }
+
+    private noteContentContainsImageLink(content: string, note: TFile, image: TFile): boolean {
+        const oldPath = normalizePath(image.path);
+        const oldRelPath = this.getRelativePathFromNote(note, oldPath);
+        const oldName = image.name;
+
+        const wikiRegex = /!?\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]/g;
+        let match: RegExpExecArray | null;
+        while ((match = wikiRegex.exec(content)) !== null) {
+            if (this.matchesImageTarget(match[1] ?? "", oldPath, oldRelPath, oldName)) {
+                return true;
+            }
+        }
+
+        const mdRegex = /!?\[[^\]]*\]\((<[^>]+>|[^)\s]+)[^)]*\)/g;
+        while ((match = mdRegex.exec(content)) !== null) {
+            if (this.matchesImageTarget(match[1] ?? "", oldPath, oldRelPath, oldName)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private async waitForImageLinkInNote(note: TFile, image: TFile): Promise<void> {
+        const oldPath = normalizePath(image.path);
+        const oldRelPath = this.getRelativePathFromNote(note, oldPath);
+        const oldName = image.name;
+
+        for (let attempt = 0; attempt < LINK_WAIT_MAX_ATTEMPTS; attempt += 1) {
+            if (this.destroyed) {
+                return;
+            }
+
+            let checkedEditor = false;
+            for (const leaf of this.plugin.app.workspace.getLeavesOfType("markdown")) {
+                if (leaf.view instanceof MarkdownView && leaf.view.file?.path === note.path) {
+                    checkedEditor = true;
+                    if (this.noteContentContainsImageLink(leaf.view.editor.getValue(), note, image)) {
+                        return;
+                    }
+                }
+            }
+
+            if (!checkedEditor) {
+                const cache = this.plugin.app.metadataCache.getFileCache(note);
+                const cachedRefs = [...(cache?.embeds ?? []), ...(cache?.links ?? [])];
+                if (
+                    cachedRefs.some((ref) =>
+                        this.matchesImageTarget(ref.link, oldPath, oldRelPath, oldName),
+                    )
+                ) {
+                    return;
+                }
+                try {
+                    const diskContent = await this.plugin.app.vault.cachedRead(note);
+                    if (this.noteContentContainsImageLink(diskContent, note, image)) {
+                        return;
+                    }
+                } catch {
+                    // Ignore transient read errors while waiting.
+                }
+            }
+
+            await new Promise<void>((resolve) => {
+                window.setTimeout(resolve, LINK_WAIT_INTERVAL_MS);
+            });
+        }
+    }
+
     private async renameImage(image: TFile, note: TFile): Promise<void> {
         // Re-verify image still exists (guards against rapid delete/move).
         if (!this.plugin.app.vault.getAbstractFileByPath(image.path)) {
+            return;
+        }
+
+        // Wait briefly for Obsidian to insert the pasted embed/link into the note before renaming.
+        await this.waitForImageLinkInNote(note, image);
+        if (this.destroyed || !this.plugin.app.vault.getAbstractFileByPath(image.path)) {
             return;
         }
 
@@ -648,9 +948,11 @@ export class AutoNoteFolderNRenameModule {
             return;
         }
 
+        const oldPath = normalizePath(image.path);
+        const oldName = image.name;
+
         this.reservedTargetPaths.add(targetPath);
         try {
-            const oldLink = this.plugin.app.fileManager.generateMarkdownLink(image, note.path);
             await this.plugin.app.fileManager.renameFile(image, targetPath);
 
             const renamed = this.plugin.app.vault.getAbstractFileByPath(targetPath);
@@ -659,38 +961,67 @@ export class AutoNoteFolderNRenameModule {
             }
 
             const newLink = this.plugin.app.fileManager.generateMarkdownLink(renamed, note.path);
-            if (oldLink === newLink) {
-                return;
-            }
-
-            await this.updateNoteLink(note, oldLink, newLink);
+            await this.updateNoteLink(note, oldPath, oldName, renamed, newLink);
         } finally {
             this.reservedTargetPaths.delete(targetPath);
         }
     }
 
     /**
-     * Updates the image link inside the EXACT owning note (whether currently active in any leaf or in background).
+     * Updates all matching image link occurrences inside the EXACT owning note
+     * (whether currently active in any leaf or in background), preserving aliases/sizes.
      */
-    private async updateNoteLink(note: TFile, oldLink: string, newLink: string): Promise<void> {
+    private async updateNoteLink(
+        note: TFile,
+        oldPath: string,
+        oldName: string,
+        renamed: TFile,
+        newLink: string,
+    ): Promise<void> {
         for (const leaf of this.plugin.app.workspace.getLeavesOfType("markdown")) {
             if (leaf.view instanceof MarkdownView && leaf.view.file?.path === note.path) {
                 const editor = leaf.view.editor;
                 const content = editor.getValue();
-                const matchIndex = content.indexOf(oldLink);
-                if (matchIndex >= 0) {
-                    const from = editor.offsetToPos(matchIndex);
-                    const to = editor.offsetToPos(matchIndex + oldLink.length);
-                    editor.replaceRange(newLink, from, to);
+                const replacements = this.collectImageLinkReplacements(
+                    content,
+                    note,
+                    oldPath,
+                    oldName,
+                    renamed,
+                    newLink,
+                );
+                if (replacements.length > 0) {
+                    replacements.sort((a, b) => b.start - a.start);
+                    for (const item of replacements) {
+                        const from = editor.offsetToPos(item.start);
+                        const to = editor.offsetToPos(item.end);
+                        editor.replaceRange(item.replacement, from, to);
+                    }
                 }
                 return;
             }
         }
 
         // Note is not currently open in an editor leaf: update atomically via vault.process.
-        await this.plugin.app.vault.process(note, (data) =>
-            data.includes(oldLink) ? data.replace(oldLink, newLink) : data,
-        );
+        await this.plugin.app.vault.process(note, (data) => {
+            const replacements = this.collectImageLinkReplacements(
+                data,
+                note,
+                oldPath,
+                oldName,
+                renamed,
+                newLink,
+            );
+            if (replacements.length === 0) {
+                return data;
+            }
+            replacements.sort((a, b) => b.start - a.start);
+            let updated = data;
+            for (const item of replacements) {
+                updated = updated.slice(0, item.start) + item.replacement + updated.slice(item.end);
+            }
+            return updated;
+        });
     }
 
     private async ensureFolderNote(note: TFile): Promise<TFile> {
@@ -703,16 +1034,24 @@ export class AutoNoteFolderNRenameModule {
             ? normalizePath(`${parentPath}/${note.basename}`)
             : normalizePath(note.basename);
 
-        if (!this.plugin.app.vault.getAbstractFileByPath(folderPath)) {
+        const existingFolder = this.plugin.app.vault.getAbstractFileByPath(folderPath);
+        if (!existingFolder) {
             await this.plugin.app.vault.createFolder(folderPath);
+        } else if (!(existingFolder instanceof TFolder)) {
+            return note;
         }
 
         const cfg = this.plugin.settings.autoFolderNoteAndRename;
         const targetFileName =
-            cfg.storageMode === "inside-index" ? `${cfg.indexFileName || "index"}.md` : note.name;
+            cfg.storageMode === "inside-index" ? `${this.getSanitizedIndexFileName()}.md` : note.name;
         const newPath = normalizePath(`${folderPath}/${targetFileName}`);
 
         if (note.path === newPath) {
+            return note;
+        }
+
+        // Guard against overwriting or colliding with an existing file/folder at the destination.
+        if (this.plugin.app.vault.getAbstractFileByPath(newPath)) {
             return note;
         }
 
@@ -722,7 +1061,7 @@ export class AutoNoteFolderNRenameModule {
             throw new Error("Failed to create folder note");
         }
 
-        this.scheduleDecorations();
+        this.scheduleDecorations(true);
         return moved;
     }
 
@@ -734,23 +1073,27 @@ export class AutoNoteFolderNRenameModule {
     }
 
     private generateImageName(folder: TFolder, note: TFile, ext: string): string {
-        const format =
-            this.plugin.settings.autoFolderNoteAndRename.imageNameFormat.trim() || "{noteName}_{counter}";
+        const cfg = this.plugin.settings.autoFolderNoteAndRename;
+        const format = cfg.imageNameFormat.trim() || "{noteName}_{counter}";
         const hasCounter = format.includes("{counter}");
         const now = moment();
         const dateStr = now.format("YYYY-MM-DD");
         const timeStr = now.format("HH-mm-ss");
+        const resolvedNoteName =
+            cfg.storageMode === "inside-index" && note.parent && !note.parent.isRoot()
+                ? note.parent.name
+                : note.basename;
 
         for (let counter = 1; counter <= 9999; counter++) {
             const rawStem = format
-                .replace(/\{noteName\}/g, note.basename)
+                .replace(/\{noteName\}/g, resolvedNoteName)
                 .replace(/\{counter\}/g, String(counter))
                 .replace(/\{date\}/g, dateStr)
                 .replace(/\{time\}/g, timeStr)
                 .trim();
-            const safeStem = safeNoteTitle(rawStem, note.basename);
+            const safeStem = safeNoteTitle(rawStem, resolvedNoteName);
             const stem = hasCounter || counter === 1 ? safeStem : `${safeStem}_${counter}`;
-            const candidate = `${stem || note.basename}.${ext}`;
+            const candidate = `${stem || resolvedNoteName}.${ext}`;
             const fullPath = normalizePath(`${folder.path}/${candidate}`);
 
             if (
@@ -761,6 +1104,6 @@ export class AutoNoteFolderNRenameModule {
             }
         }
 
-        return `${note.basename}_${Date.now()}.${ext}`;
+        return `${resolvedNoteName}_${Date.now()}.${ext}`;
     }
 }

@@ -51,6 +51,8 @@ export const DEFAULT_FILE_TREE_COLOR_SETTINGS: FileTreeColorSettings = {
     folderTextColors: {},
 };
 
+const SAVE_DEBOUNCE_MS = 300;
+
 function clamp(value: number, min: number, max: number): number {
     return Math.min(max, Math.max(min, value));
 }
@@ -122,19 +124,26 @@ export function normalizeFileTreeColorSettings(
 }
 
 export class FileTreeColorSettingsRenderer {
+    private saveTimer: number | null = null;
+
     constructor(private readonly plugin: FileTreeColoringSettingsPluginApi) {}
 
-    render(containerEl: HTMLElement): void {
+    render(containerEl: HTMLElement, onStatusChange?: () => void): void {
         containerEl.empty();
         this.plugin.fileTreeColoring.initializeMissingTopLevelColors();
 
         const panel = containerEl.createDiv({ cls: "wop-filetree-panel" });
+        const textPickers = new Map<string, { setValue: (hex: string) => unknown }>();
 
-        this.renderGeneralSettings(panel, () => this.render(containerEl));
-        this.renderFolderColors(panel, () => this.render(containerEl));
+        this.renderGeneralSettings(panel, textPickers, onStatusChange);
+        this.renderFolderColors(panel, textPickers);
     }
 
-    private renderGeneralSettings(panel: HTMLElement, rerender: () => void): void {
+    private renderGeneralSettings(
+        panel: HTMLElement,
+        textPickers: Map<string, { setValue: (hex: string) => unknown }>,
+        onStatusChange?: () => void,
+    ): void {
         new Setting(panel).setName("File tree coloring").setHeading();
 
         new Setting(panel)
@@ -143,7 +152,11 @@ export class FileTreeColorSettingsRenderer {
             .addToggle((toggle) => {
                 toggle.setValue(this.plugin.settings.fileTreeColoring.enabled).onChange(async (value) => {
                     this.plugin.settings.fileTreeColoring.enabled = value;
+                    if (value) {
+                        this.plugin.fileTreeColoring.initializeMissingTopLevelColors();
+                    }
                     await this.saveAndRefresh();
+                    onStatusChange?.();
                 });
             });
 
@@ -151,10 +164,10 @@ export class FileTreeColorSettingsRenderer {
             .setName("Default text color")
             .setDesc("Fallback text color for folders that do not have a custom per-folder text color.")
             .addColorPicker((picker) => {
-                picker.setValue(this.plugin.settings.fileTreeColoring.textColor).onChange(async (value) => {
+                picker.setValue(this.plugin.settings.fileTreeColoring.textColor).onChange((value) => {
                     this.plugin.settings.fileTreeColoring.textColor = value;
-                    await this.saveAndRefresh();
-                    rerender();
+                    this.updateLivePreviews(panel, textPickers);
+                    this.debouncedSaveAndReapply();
                 });
             });
 
@@ -166,15 +179,18 @@ export class FileTreeColorSettingsRenderer {
                     .setLimits(0.1, 1, 0.05)
                     .setDynamicTooltip()
                     .setValue(this.plugin.settings.fileTreeColoring.backgroundOpacity)
-                    .onChange(async (value) => {
+                    .onChange((value) => {
                         this.plugin.settings.fileTreeColoring.backgroundOpacity = Number(value.toFixed(2));
-                        await this.saveAndRefresh();
-                        this.updateLivePreviews(panel);
+                        this.updateLivePreviews(panel, textPickers);
+                        this.debouncedSaveAndReapply();
                     });
             });
     }
 
-    private renderFolderColors(panel: HTMLElement, rerender: () => void): void {
+    private renderFolderColors(
+        panel: HTMLElement,
+        textPickers: Map<string, { setValue: (hex: string) => unknown }>,
+    ): void {
         new Setting(panel)
             .setName("Top-level folders")
             .setDesc("Colors are randomized once on initial setup and stay fixed. Pick custom background and text colors per folder.")
@@ -205,6 +221,7 @@ export class FileTreeColorSettingsRenderer {
                 cls: "wop-filetree-live-preview",
                 text: `${folder.name} / note.md`,
             });
+            previewEl.dataset.folderKey = key;
             previewEl.dataset.folderBg = bgColor;
             previewEl.style.background = applyColorOpacity(bgColor, cfg.backgroundOpacity);
             previewEl.style.color = effectiveText;
@@ -215,11 +232,11 @@ export class FileTreeColorSettingsRenderer {
             let bgPickerRef: { setValue: (hex: string) => unknown } | null = null;
             setting.addColorPicker((picker) => {
                 bgPickerRef = picker;
-                picker.setValue(bgColor).onChange(async (value) => {
+                picker.setValue(bgColor).onChange((value) => {
                     cfg.folderColors[key] = value;
                     previewEl.dataset.folderBg = value;
                     previewEl.style.background = applyColorOpacity(value, cfg.backgroundOpacity);
-                    await this.saveAndRefresh();
+                    this.debouncedSaveAndReapply();
                 });
             });
 
@@ -229,10 +246,11 @@ export class FileTreeColorSettingsRenderer {
             let textPickerRef: { setValue: (hex: string) => unknown } | null = null;
             setting.addColorPicker((picker) => {
                 textPickerRef = picker;
-                picker.setValue(effectiveText).onChange(async (value) => {
+                textPickers.set(key, picker);
+                picker.setValue(effectiveText).onChange((value) => {
                     cfg.folderTextColors[key] = value;
                     previewEl.style.color = value;
-                    await this.saveAndRefresh();
+                    this.debouncedSaveAndReapply();
                 });
             });
 
@@ -246,7 +264,7 @@ export class FileTreeColorSettingsRenderer {
                         bgPickerRef?.setValue(nextColor);
                         previewEl.dataset.folderBg = nextColor;
                         previewEl.style.background = applyColorOpacity(nextColor, cfg.backgroundOpacity);
-                        await this.saveAndRefresh();
+                        await this.saveAndReapply();
                     }),
             );
 
@@ -258,27 +276,61 @@ export class FileTreeColorSettingsRenderer {
                         delete cfg.folderTextColors[key];
                         textPickerRef?.setValue(cfg.textColor);
                         previewEl.style.color = cfg.textColor;
-                        await this.saveAndRefresh();
+                        await this.saveAndReapply();
                         new Notice(`Reset text color for ${folder.name} to default.`);
                     }),
             );
         });
-
-        // Keep rerender referenced cleanly for future bulk actions.
-        void rerender;
     }
 
-    private updateLivePreviews(panel: HTMLElement): void {
-        const opacity = this.plugin.settings.fileTreeColoring.backgroundOpacity;
+    private updateLivePreviews(
+        panel: HTMLElement,
+        textPickers?: Map<string, { setValue: (hex: string) => unknown }>,
+    ): void {
+        const cfg = this.plugin.settings.fileTreeColoring;
+        const opacity = cfg.backgroundOpacity;
         panel.querySelectorAll<HTMLElement>(".wop-filetree-live-preview").forEach((el) => {
             const bg = el.dataset.folderBg;
             if (bg) {
                 el.style.background = applyColorOpacity(bg, opacity);
             }
+            const folderKey = el.dataset.folderKey;
+            if (folderKey) {
+                const customText = cfg.folderTextColors[folderKey];
+                const effectiveText = customText || cfg.textColor;
+                el.style.color = effectiveText;
+                if (!customText) {
+                    textPickers?.get(folderKey)?.setValue(effectiveText);
+                }
+            }
         });
     }
 
+    private debouncedSaveAndReapply(): void {
+        this.plugin.fileTreeColoring.reapplyStyles();
+        if (this.saveTimer !== null) {
+            window.clearTimeout(this.saveTimer);
+        }
+        this.saveTimer = window.setTimeout(() => {
+            this.saveTimer = null;
+            void this.plugin.saveSettings();
+        }, SAVE_DEBOUNCE_MS);
+    }
+
+    private async saveAndReapply(): Promise<void> {
+        if (this.saveTimer !== null) {
+            window.clearTimeout(this.saveTimer);
+            this.saveTimer = null;
+        }
+        await this.plugin.saveSettings();
+        this.plugin.fileTreeColoring.reapplyStyles();
+    }
+
     private async saveAndRefresh(): Promise<void> {
+        if (this.saveTimer !== null) {
+            window.clearTimeout(this.saveTimer);
+            this.saveTimer = null;
+        }
         await this.plugin.saveSettings();
         this.plugin.fileTreeColoring.refresh();
     }

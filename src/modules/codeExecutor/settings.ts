@@ -29,7 +29,7 @@ function toNumberOrDefault(value: unknown, fallback: number): number {
 }
 
 function normalizeLanguage(value: unknown): string {
-    const raw = String(value ?? "").trim().toLowerCase();
+    const raw = String(value ?? "").trim().toLowerCase().replace(/\s+/g, "");
     return raw || DEFAULT_CODE_EXECUTOR_SETTINGS.codeBlockLanguage;
 }
 
@@ -58,7 +58,7 @@ export class CodeExecutorSettingsRenderer {
         this.plugin = plugin;
     }
 
-    render(containerEl: HTMLElement): void {
+    render(containerEl: HTMLElement, onStatusChange?: () => void): void {
         new Setting(containerEl)
             .setName("Enable code executor")
             .setDesc("Render a runnable code block UI with input, Activate button, and captured console output.")
@@ -66,6 +66,7 @@ export class CodeExecutorSettingsRenderer {
                 toggle.setValue(this.plugin.settings.codeExecutor.enabled).onChange(async (value) => {
                     this.plugin.settings.codeExecutor.enabled = value;
                     await this.plugin.saveSettings();
+                    onStatusChange?.();
                 }),
             );
 
@@ -132,9 +133,13 @@ export class CodeExecutorSettingsRenderer {
                         if (!value.trim()) {
                             return;
                         }
+                        const numeric = Number(value);
+                        if (!Number.isFinite(numeric)) {
+                            return;
+                        }
                         const parsed = normalizeCodeExecutorSettings({
                             ...this.plugin.settings.codeExecutor,
-                            maxOutputLines: Number(value),
+                            maxOutputLines: numeric,
                         });
                         this.plugin.settings.codeExecutor.maxOutputLines = parsed.maxOutputLines;
                         await this.plugin.saveSettings();
@@ -145,6 +150,7 @@ export class CodeExecutorSettingsRenderer {
                 return text;
             });
 
+        const lang = this.plugin.settings.codeExecutor.codeBlockLanguage;
         const help = containerEl.createDiv({ cls: "wop-help-box" });
         help.createEl("strong", { text: "Usage and syntax" });
         help.createEl("p", {
@@ -152,7 +158,7 @@ export class CodeExecutorSettingsRenderer {
         });
 
         const exampleNoInput = [
-            "```wop-run",
+            `\`\`\`${lang}`,
             "// @title: Quick test",
             "// @inputs: none",
             "console.log('No input required');",
@@ -161,7 +167,7 @@ export class CodeExecutorSettingsRenderer {
         this.renderExampleWithCopy(help, "No input", exampleNoInput);
 
         const exampleOneInput = [
-            "```wop-run",
+            `\`\`\`${lang}`,
             "// default mode (no @inputs line): one input field named 'input'",
             "console.log('Hello', input);",
             "```",
@@ -169,7 +175,7 @@ export class CodeExecutorSettingsRenderer {
         this.renderExampleWithCopy(help, "Single input", exampleOneInput);
 
         const exampleManyInputs = [
-            "```wop-run",
+            `\`\`\`${lang}`,
             "// @inputs: name=Guest, qty=1, note",
             "const total = Number(inputs.qty || '0') * 2;",
             "console.log('Name:', inputs.name);",

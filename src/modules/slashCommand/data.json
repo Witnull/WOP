@@ -54,7 +54,7 @@
         "super": {
             "command": "super",
             "alias": null,
-            "value": "____"
+            "value": "<sup></sup>"
         },
         "underline": {
             "command": "underline",
@@ -139,7 +139,7 @@
         "note": {
             "command": "note",
             "alias": null,
-            "value": ">[!NOTE] >"
+            "value": ">[!NOTE] "
         },
         "todo": {
             "command": "todo",

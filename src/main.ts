@@ -24,9 +24,14 @@ export default class MyPlugin extends Plugin {
 	transcribe!: TranscribeModule;
 	homepage!: HomepageModule;
 	private saveQueue: Promise<void> = Promise.resolve();
+	private unloaded = false;
 
 	async onload() {
+		this.unloaded = false;
 		await this.loadSettings();
+		if (this.unloaded) {
+			return;
+		}
 		this.fileTreeColoring = new FileTreeColoringModule(this);
 		this.fileTreeColoring.register();
 		this.autoFolderRename = new AutoNoteFolderNRenameModule(this);
@@ -56,12 +61,37 @@ export default class MyPlugin extends Plugin {
 	}
 
 	onunload() {
-		this.homepage?.destroy();
-		this.transcribe?.destroy();
-		this.instaNote?.destroy();
-		this.assistantDot?.destroy();
-		this.fileTreeColoring?.destroy();
-		this.autoFolderRename?.destroy();
+		this.unloaded = true;
+		try {
+			this.homepage?.destroy();
+		} catch (err) {
+			console.error("[WOP] Failed to destroy homepage module:", err);
+		}
+		try {
+			this.transcribe?.destroy();
+		} catch (err) {
+			console.error("[WOP] Failed to destroy transcribe module:", err);
+		}
+		try {
+			this.instaNote?.destroy();
+		} catch (err) {
+			console.error("[WOP] Failed to destroy instaNote module:", err);
+		}
+		try {
+			this.assistantDot?.destroy();
+		} catch (err) {
+			console.error("[WOP] Failed to destroy assistantDot module:", err);
+		}
+		try {
+			this.fileTreeColoring?.destroy();
+		} catch (err) {
+			console.error("[WOP] Failed to destroy fileTreeColoring module:", err);
+		}
+		try {
+			this.autoFolderRename?.destroy();
+		} catch (err) {
+			console.error("[WOP] Failed to destroy autoFolderRename module:", err);
+		}
 		// this.encryptModule?.destroy();
 	}
 

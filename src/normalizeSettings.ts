@@ -10,21 +10,17 @@ import { normalizeAutoFolderNoteAndRenameSettings } from "./modules/autoNoteFold
 import { normalizeAssistantDotSettings } from "./modules/assistantDot/settings";
 import { normalizeInstaNoteSettings } from "./modules/instaNote/settings";
 import { normalizeTranscribeSettings } from "./modules/transcribe/settings";
-
 import { normalizeHomepageSettings } from "./modules/homepage/settings";
 
 export function normalizeSettings(value: unknown): MyPluginSettings {
     const data = mergeSettings(DEFAULT_SETTINGS, value);
-    // Seed maps have dynamic keys rather than a fixed default shape.
-    const raw = value as Partial<MyPluginSettings> | null | undefined;
     return {
         slash: normalizeSlashSettings(data.slash),
         variableParser: normalizeVariableParserSettings(data.variableParser),
         templateCommand: normalizeTemplateCommandSettings(data.templateCommand),
         magicWikilink: normalizeMagicWikilinkSettings(data.magicWikilink),
         codeExecutor: normalizeCodeExecutorSettings(data.codeExecutor),
-        fileTreeColoring: normalizeFileTreeColorSettings({ ...data.fileTreeColoring,
-            folderSeeds: raw?.fileTreeColoring?.folderSeeds }),
+        fileTreeColoring: normalizeFileTreeColorSettings(data.fileTreeColoring),
         autoFolderNoteAndRename: normalizeAutoFolderNoteAndRenameSettings(data.autoFolderNoteAndRename),
         assistantDot: normalizeAssistantDotSettings(data.assistantDot),
         instaNote: normalizeInstaNoteSettings(data.instaNote),

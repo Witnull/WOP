@@ -31,6 +31,15 @@ interface VariableSeedData {
 }
 
 const variableSeed = variableSeedData as VariableSeedData;
+let variableRulesVersion = 0;
+
+export function getVariableRulesVersion(): number {
+    return variableRulesVersion;
+}
+
+function bumpVariableRulesVersion(): void {
+    variableRulesVersion += 1;
+}
 
 function toSafeId(value: string, fallback: string): string {
     const id = value.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
@@ -73,6 +82,7 @@ export function normalizeVariableParserSettings(
         rule.id = ruleIds[index] ?? `rule-${index + 1}`;
     });
 
+    bumpVariableRulesVersion();
     return merged;
 }
 
@@ -120,6 +130,7 @@ export class VariableParserSettingsRenderer {
                 .addToggle((toggle) =>
                     toggle.setValue(rule.enabled).setTooltip("Enable rule").onChange(async (value) => {
                         rule.enabled = value;
+                        bumpVariableRulesVersion();
                         await this.plugin.saveSettings();
                     }),
                 )
@@ -127,6 +138,7 @@ export class VariableParserSettingsRenderer {
                     text.inputEl.addClass("wop-responsive-input");
                     return text.setPlaceholder("pattern (e.g. ->)").setValue(rule.pattern).onChange(async (value) => {
                         rule.pattern = value;
+                        bumpVariableRulesVersion();
                         await this.plugin.saveSettings();
                     });
                 })
@@ -137,6 +149,7 @@ export class VariableParserSettingsRenderer {
                         .setValue(rule.replacement)
                         .onChange(async (value) => {
                             rule.replacement = value;
+                            bumpVariableRulesVersion();
                             await this.plugin.saveSettings();
                         });
                 })
