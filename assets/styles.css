@@ -961,3 +961,124 @@
     color: var(--text-muted);
     white-space: nowrap;
 }
+
+
+
+/* ===== Compact & Hideable Insta Note Topbar ===== */
+.wop-instanote-bar {
+    gap: 4px;
+    padding: 3px 6px;
+    min-height: 28px;
+}
+
+.wop-instanote-bar.is-hidden {
+    display: none !important;
+}
+
+.wop-instanote-bar .clickable-icon {
+    padding: 2px 4px;
+    width: 22px;
+    height: 22px;
+}
+
+.wop-instanote-bar .clickable-icon svg,
+.wop-instanote-icon svg {
+    width: 12px;
+    height: 12px;
+}
+
+.wop-instanote-bar .wop-instanote-hide-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    width: auto;
+    min-width: 54px;
+    height: 24px;
+    padding: 2px 7px;
+    flex-shrink: 0;
+    border: 1px solid var(--interactive-accent);
+    border-radius: 5px;
+    background: var(--background-secondary);
+    color: var(--text-normal);
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.wop-instanote-bar .wop-instanote-hide-btn:hover {
+    background: var(--background-modifier-hover);
+}
+
+.wop-instanote-bar .wop-instanote-hide-btn:focus-visible {
+    outline: 2px solid var(--interactive-accent);
+    outline-offset: 2px;
+}
+
+.wop-instanote-folder-chip {
+    max-width: 96px;
+    padding: 1px 6px;
+    height: 22px;
+    font-size: 11px;
+    gap: 3px;
+}
+
+.wop-instanote-input {
+    padding: 2px 7px;
+    height: 22px;
+    font-size: 11px;
+}
+
+.wop-instanote-controls {
+    gap: 4px;
+}
+
+.wop-instanote-opacity-wrap {
+    gap: 3px;
+}
+
+.wop-instanote-opacity-slider {
+    width: 48px;
+    height: 12px;
+}
+
+.wop-instanote-opacity-value {
+    font-size: 10px;
+    min-width: 24px;
+}
+
+.wop-instanote-reveal-tab {
+    display: none;
+    position: absolute;
+    top: 2px;
+    right: 6px;
+    z-index: 30;
+    width: 22px;
+    height: 16px;
+    padding: 0;
+    border-radius: 0 0 6px 6px;
+    border: 1px solid var(--background-modifier-border);
+    background: var(--background-secondary);
+    opacity: 0.45;
+    transition: opacity 0.15s ease;
+}
+
+.wop-instanote-reveal-tab.is-visible {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.wop-instanote-reveal-tab:hover {
+    opacity: 1;
+    border-color: var(--interactive-accent);
+}
+
+.wop-instanote-reveal-tab svg {
+    width: 11px;
+    height: 11px;
+}
+
+.wop-instanote-layer-page {
+    top: var(--wop-instanote-topbar-height, 28px);
+}

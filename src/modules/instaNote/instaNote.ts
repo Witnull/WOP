@@ -108,6 +108,7 @@ export class InstaNoteModule {
     private readonly plugin: InstaNotePluginApi;
     private readonly trackedLeaves = new WeakSet<WorkspaceLeaf>();
     private readonly breadcrumbSyncCallbacks = new Map<WorkspaceLeaf, (file: TFile) => void>();
+    private readonly topbarObservers = new Map<WorkspaceLeaf, ResizeObserver>();
     private activePopoutLeaf: WorkspaceLeaf | null = null;
 
     constructor(plugin: InstaNotePluginApi) {
@@ -170,6 +171,8 @@ export class InstaNoteModule {
     destroy(): void {
         this.plugin.assistantDot?.unregisterMode("insta-note");
         this.breadcrumbSyncCallbacks.clear();
+        this.topbarObservers.forEach((observer) => observer.disconnect());
+        this.topbarObservers.clear();
         this.activePopoutLeaf = null;
     }
 
@@ -354,6 +357,8 @@ export class InstaNoteModule {
                     this.activePopoutLeaf = null;
                 }
                 this.breadcrumbSyncCallbacks.delete(leaf);
+                this.topbarObservers.get(leaf)?.disconnect();
+                this.topbarObservers.delete(leaf);
                 let dirty = false;
                 if (this.plugin.settings.instaNote.rememberSize && !browserWin.isDestroyed()) {
                     const bounds = browserWin.getBounds();
@@ -387,6 +392,8 @@ export class InstaNoteModule {
         }
 
         leafEl.querySelector(".wop-instanote-bar")?.remove();
+        leafEl.querySelector(".wop-instanote-reveal-tab")?.remove();
+        this.topbarObservers.get(leaf)?.disconnect();
         leafEl.querySelector(".wop-instanote-layer-page")?.remove();
 
         const doc = leafEl.ownerDocument;
@@ -472,9 +479,72 @@ export class InstaNoteModule {
             void this.plugin.saveSettings();
         });
 
+        // Hide topbar toggle button
+        const hideBarBtn = doc.createElement("button");
+        hideBarBtn.className = "clickable-icon wop-instanote-hide-btn";
+        hideBarBtn.type = "button";
+        hideBarBtn.title = "Hide top bar";
+        hideBarBtn.setAttribute("aria-label", "Hide top bar");
+        setIcon(hideBarBtn, "chevron-up");
+        hideBarBtn.createSpan({ text: "Hide", cls: "wop-instanote-hide-label" });
+
+        // Tiny floating reveal tab shown only when topbar is hidden
+        const revealTabBtn = doc.createElement("button");
+        revealTabBtn.className = "clickable-icon wop-instanote-reveal-tab";
+        revealTabBtn.type = "button";
+        revealTabBtn.title = "Show Insta Note top bar";
+        setIcon(revealTabBtn, "chevron-down");
+
+        let manualBarPreference: "shown" | "hidden" | null = null;
+        const setBarHidden = (hidden: boolean): void => {
+            barEl.classList.toggle("is-hidden", hidden);
+            revealTabBtn.classList.toggle("is-visible", hidden);
+            leafEl.style.setProperty("--wop-instanote-topbar-height", `${hidden ? 0 : barEl.getBoundingClientRect().height}px`);
+        };
+
+        hideBarBtn.addEventListener("click", () => {
+            manualBarPreference = "hidden";
+            setBarHidden(true);
+        });
+
+        revealTabBtn.addEventListener("click", () => {
+            manualBarPreference = "shown";
+            setBarHidden(false);
+        });
+
+        // Auto-hide top bar when the popout is scaled small (< 340px wide or < 280px tall)
+        const SMALL_WIDTH_PX = 340;
+        const SMALL_HEIGHT_PX = 280;
+        const syncResponsiveBar = (w: number, h: number): void => {
+            if (w <= 0 || h <= 0) {
+                return;
+            }
+            const isSmall = w < SMALL_WIDTH_PX || h < SMALL_HEIGHT_PX;
+            if (isSmall && manualBarPreference !== "shown") {
+                setBarHidden(true);
+            } else if (!isSmall && manualBarPreference !== "hidden") {
+                setBarHidden(false);
+            }
+        };
+
+        if (typeof ResizeObserver !== "undefined") {
+            const ro = new ResizeObserver((entries) => {
+                const rect = entries[0]?.contentRect;
+                if (rect) {
+                    syncResponsiveBar(rect.width, rect.height);
+                }
+            });
+            ro.observe(leafEl);
+            this.topbarObservers.set(leaf, ro);
+            const leafWin = (leafEl as HTMLElement & { win?: Window }).win;
+            leafWin?.addEventListener("unload", () => ro.disconnect(), { once: true });
+        }
+
+
         controlsEl.appendChild(searchWrap);
         controlsEl.appendChild(opacityWrap);
         controlsEl.appendChild(pinBtn);
+        controlsEl.appendChild(hideBarBtn);
 
         topRow.appendChild(breadcrumbsEl);
         topRow.appendChild(controlsEl);
@@ -485,6 +555,7 @@ export class InstaNoteModule {
         layerPageEl.className = "wop-instanote-layer-page";
 
         leafEl.insertBefore(barEl, leafEl.firstChild);
+        leafEl.insertBefore(revealTabBtn, barEl.nextSibling);
         leafEl.appendChild(layerPageEl);
 
         const closeLayerPage = (): void => {
