@@ -264,11 +264,34 @@ export function buildFloatingDotHtml(bridgeBaseUrl: string, token: string): stri
   .panel-submit:hover {
     filter: brightness(1.08);
   }
+  .list-filter-bar {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .list-filter-btn {
+    flex: 1;
+    border: 0.5px solid rgba(255, 255, 255, 0.12);
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--muted);
+    border-radius: 7px;
+    padding: 4px 8px;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .list-filter-btn.is-active {
+    background: rgba(124, 111, 247, 0.28);
+    border-color: rgba(124, 111, 247, 0.65);
+    color: var(--text);
+  }
   .job-list {
     display: flex;
     flex-direction: column;
     gap: 5px;
     overflow-y: auto;
+    flex: 1;
+    min-height: 0;
   }
   .job-item {
     border: 0.5px solid rgba(255, 255, 255, 0.08);
@@ -402,6 +425,7 @@ export function buildFloatingDotHtml(bridgeBaseUrl: string, token: string): stri
   let snapshot = null;
   let view = "collapsed"; // "collapsed" | "menu" | "panel"
   let activeModeId = null;
+  let listFilter = "session"; // "session" | "all"
 
   async function post(path, body) {
     try {
@@ -555,14 +579,47 @@ export function buildFloatingDotHtml(bridgeBaseUrl: string, token: string): stri
       cardBodyEl.appendChild(form);
       setTimeout(() => input.focus(), 30);
 
+      const allItems = snapshot.itemsByMode[mode.id] || [];
+      const sessionItems = allItems.filter((it) => it.isSession !== false);
+      const historyItems = allItems.filter((it) => it.status === "ready");
+
+      // Show Session / All history switcher so users can view current session OR all saved transcripts.
+      const filterBar = document.createElement("div");
+      filterBar.className = "list-filter-bar";
+
+      const sessionTab = document.createElement("button");
+      sessionTab.type = "button";
+      sessionTab.className = "list-filter-btn" + (listFilter === "session" ? " is-active" : "");
+      sessionTab.textContent = "Session (" + sessionItems.length + ")";
+      sessionTab.addEventListener("click", () => {
+        listFilter = "session";
+        renderCard();
+      });
+
+      const allTab = document.createElement("button");
+      allTab.type = "button";
+      allTab.className = "list-filter-btn" + (listFilter === "all" ? " is-active" : "");
+      allTab.textContent = "All history (" + historyItems.length + ")";
+      allTab.addEventListener("click", () => {
+        listFilter = "all";
+        renderCard();
+      });
+
+      filterBar.appendChild(sessionTab);
+      filterBar.appendChild(allTab);
+      cardBodyEl.appendChild(filterBar);
+
       const listEl = document.createElement("div");
       listEl.className = "job-list";
-      const items = snapshot.itemsByMode[mode.id] || [];
+      const items = listFilter === "all" ? historyItems : sessionItems;
 
       if (items.length === 0) {
         const empty = document.createElement("div");
         empty.className = "empty-state";
-        empty.textContent = mode.emptyListText || "No recent items yet.";
+        empty.textContent =
+          listFilter === "all"
+            ? "No saved transcripts in cache yet."
+            : (mode.emptyListText || "No recent items in this session.");
         listEl.appendChild(empty);
       } else {
         items.forEach((item) => {

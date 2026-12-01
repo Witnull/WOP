@@ -36,6 +36,7 @@ export interface TranscribeJob {
     notePath?: string;
     unread: boolean;
     errorMessage?: string;
+    isSession?: boolean;
 }
 
 export const VIEW_TYPE_TRANSCRIPT_REVIEW = "wop-transcript-review";

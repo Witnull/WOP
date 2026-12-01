@@ -8,6 +8,8 @@ export interface DotQueueItem {
     progress: number;
     timestamp: number;
     errorMessage?: string;
+    /** True for items created/run in the current Obsidian session; false for persisted disk history. */
+    isSession?: boolean;
 }
 
 export interface DotActivityUpdate {

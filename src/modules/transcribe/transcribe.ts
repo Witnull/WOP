@@ -30,7 +30,7 @@ interface TranscribePluginApi {
     assistantDot?: AssistantDotModule;
 }
 
-const MAX_RECENT_JOBS = 5;
+const MAX_HISTORY_JOBS = 50;
 const MAX_ACTIVE_QUEUED_JOBS = 5;
 const SUBMIT_COOLDOWN_MS = 2000;
 const RETRY_COOLDOWN_MS = 3000;
@@ -159,6 +159,9 @@ export class TranscribeModule {
         });
 
         this.syncDotActivity();
+        this.plugin.app.workspace.onLayoutReady(() => {
+            void this.loadCachedHistoryOnStartup();
+        });
     }
 
     destroy(): void {
@@ -241,6 +244,7 @@ export class TranscribeModule {
         job.progress = 0;
         job.errorMessage = undefined;
         job.timestamp = now;
+        job.isSession = true;
         this.syncDotActivity("Retrying...");
         new Notice(`Retrying: ${job.title}`);
         void this.processQueue();
@@ -253,6 +257,7 @@ export class TranscribeModule {
         );
         if (existingInSession) {
             existingInSession.unread = true;
+            existingInSession.isSession = true;
             existingInSession.timestamp = Date.now();
             this.syncDotActivity("Cached");
             new Notice(`Reused cached transcript: ${existingInSession.title}`);
@@ -271,10 +276,11 @@ export class TranscribeModule {
                 timestamp: Date.now(),
                 cachePath: diskMatch.cachePath,
                 unread: true,
+                isSession: true,
             };
             this.jobs.unshift(restoredJob);
-            if (this.jobs.length > MAX_RECENT_JOBS) {
-                this.jobs.length = MAX_RECENT_JOBS;
+            if (this.jobs.length > MAX_HISTORY_JOBS) {
+                this.jobs.length = MAX_HISTORY_JOBS;
             }
             this.syncDotActivity("Cached");
             new Notice(`Loaded cached transcript: ${restoredJob.title}`);
@@ -307,15 +313,70 @@ export class TranscribeModule {
             timestamp: Date.now(),
             cachePath,
             unread: false,
+            isSession: true,
         };
 
         this.jobs.unshift(job);
-        if (this.jobs.length > MAX_RECENT_JOBS) {
-            this.jobs.length = MAX_RECENT_JOBS;
+        if (this.jobs.length > MAX_HISTORY_JOBS) {
+            this.jobs.length = MAX_HISTORY_JOBS;
         }
 
         this.syncDotActivity();
         void this.processQueue();
+    }
+
+    private async loadCachedHistoryOnStartup(): Promise<void> {
+        const adapter = this.plugin.app.vault.adapter;
+        if (!(await adapter.exists(CACHE_FOLDER))) {
+            return;
+        }
+
+        try {
+            const listing = await adapter.list(CACHE_FOLDER);
+            const loaded: TranscribeJob[] = [];
+            const existingCachePaths = new Set(this.jobs.map((j) => j.cachePath));
+
+            for (const filePath of listing.files) {
+                if (!filePath.endsWith(".json") || existingCachePaths.has(filePath)) {
+                    continue;
+                }
+                try {
+                    const raw = await adapter.read(filePath);
+                    const payload = JSON.parse(raw) as CachedTranscriptPayload;
+                    if (!payload?.url && !payload?.title) {
+                        continue;
+                    }
+                    loaded.push({
+                        id: payload.jobId || `hist-${filePath}`,
+                        url: payload.url || "",
+                        title: payload.title || payload.url || "Transcript",
+                        status: "ready",
+                        progress: 100,
+                        timestamp: Number(payload.createdAt) || Date.now(),
+                        cachePath: filePath,
+                        unread: false,
+                        isSession: false,
+                    });
+                } catch {
+                    // Skip unreadable cache files.
+                }
+            }
+
+            if (loaded.length === 0) {
+                return;
+            }
+
+            loaded.sort((a, b) => b.timestamp - a.timestamp);
+            for (const item of loaded) {
+                if (this.jobs.length >= MAX_HISTORY_JOBS) {
+                    break;
+                }
+                this.jobs.push(item);
+            }
+            this.syncDotActivity();
+        } catch {
+            // Ignore cache directory scan errors on startup.
+        }
     }
 
     private async findCachedTranscriptByUrl(
@@ -620,7 +681,7 @@ export class TranscribeModule {
             state = "error";
         }
 
-        const items: DotQueueItem[] = this.jobs.slice(0, MAX_RECENT_JOBS).map((j) => ({
+        const items: DotQueueItem[] = this.jobs.slice(0, MAX_HISTORY_JOBS).map((j) => ({
             id: j.id,
             title: j.title,
             subtitle: j.status,
@@ -628,6 +689,7 @@ export class TranscribeModule {
             progress: j.progress,
             timestamp: j.timestamp,
             errorMessage: j.errorMessage,
+            isSession: j.isSession !== false,
         }));
 
         this.plugin.assistantDot?.updateActivity("transcribe", {
