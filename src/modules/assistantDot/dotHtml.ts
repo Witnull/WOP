@@ -426,6 +426,7 @@ export function buildFloatingDotHtml(bridgeBaseUrl: string, token: string): stri
   let view = "collapsed"; // "collapsed" | "menu" | "panel"
   let activeModeId = null;
   let listFilter = "session"; // "session" | "all"
+  let expandedAt = 0;
 
   async function post(path, body) {
     try {
@@ -488,6 +489,7 @@ export function buildFloatingDotHtml(bridgeBaseUrl: string, token: string): stri
       return;
     }
 
+    expandedAt = Date.now();
     dotEl.style.display = "none";
     cardEl.classList.add("is-open");
     post("/ui/expand", { expanded: true });
@@ -724,6 +726,13 @@ export function buildFloatingDotHtml(bridgeBaseUrl: string, token: string): stri
 
   window.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && view !== "collapsed") {
+      setView("collapsed");
+    }
+  });
+
+  // Auto-collapse the expanded floating menu when clicking anywhere outside the window.
+  window.addEventListener("blur", () => {
+    if (view !== "collapsed" && Date.now() - expandedAt > 180) {
       setView("collapsed");
     }
   });
