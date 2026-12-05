@@ -1,6 +1,50 @@
-import { App, Modal } from "obsidian";
+import { App, Modal, setIcon } from "obsidian";
 
 export type CrashRecoveryChoice = "keep-disk" | "restore-backup" | "cancel";
+
+function createPasswordField(
+	parent: HTMLElement,
+	options: { placeholder: string; autocomplete: string; marginBottom: string },
+): { input: HTMLInputElement; toggleBtn: HTMLButtonElement } {
+	const wrap = parent.createDiv({ cls: "wop-pw-input-wrap" });
+	wrap.setCssStyles({ marginBottom: options.marginBottom });
+
+	const input = wrap.createEl("input", {
+		type: "password",
+		cls: "wop-pw-input",
+		attr: {
+			placeholder: options.placeholder,
+			autocomplete: options.autocomplete,
+		},
+	});
+
+	const toggleBtn = wrap.createEl("button", {
+		type: "button",
+		cls: "clickable-icon wop-pw-toggle-btn",
+		attr: {
+			"aria-label": "Show password",
+			"aria-pressed": "false",
+			title: "Show password",
+			tabindex: "-1",
+		},
+	});
+	setIcon(toggleBtn, "eye");
+
+	let visible = false;
+	toggleBtn.addEventListener("click", () => {
+		visible = !visible;
+		input.type = visible ? "text" : "password";
+		setIcon(toggleBtn, visible ? "eye-off" : "eye");
+		const label = visible ? "Hide password" : "Show password";
+		toggleBtn.setAttribute("aria-label", label);
+		toggleBtn.setAttribute("aria-pressed", String(visible));
+		toggleBtn.setAttribute("title", label);
+		input.focus();
+	});
+
+	return { input, toggleBtn };
+}
+
 
 export class PasswordModal extends Modal {
 	private titleText: string;
@@ -42,14 +86,11 @@ export class PasswordModal extends Modal {
 		}
 
 		const form = contentEl.createEl("form");
-		const input = form.createEl("input", {
-			type: "password",
-			attr: {
-				placeholder: "Password",
-				autocomplete: "current-password",
-			},
+		const { input, toggleBtn } = createPasswordField(form, {
+			placeholder: "Password",
+			autocomplete: "current-password",
+			marginBottom: "0.75rem",
 		});
-		input.setCssStyles({ width: "100%", marginBottom: "0.75rem" });
 
 		const errorEl = form.createDiv({ cls: "mod-warning" });
 		errorEl.setCssStyles({ minHeight: "1.25rem", marginBottom: "0.75rem" });
@@ -88,6 +129,7 @@ export class PasswordModal extends Modal {
 			busy = true;
 			submitBtn.disabled = true;
 			input.disabled = true;
+			toggleBtn.disabled = true;
 			errorEl.setText("");
 
 			void (async () => {
@@ -107,6 +149,7 @@ export class PasswordModal extends Modal {
 					busy = false;
 					submitBtn.disabled = false;
 					input.disabled = false;
+					toggleBtn.disabled = false;
 					if (!this.submitted) {
 						input.focus();
 						input.select();
@@ -157,23 +200,17 @@ export class SetPasswordModal extends Modal {
 
 		const form = contentEl.createEl("form");
 
-		const firstInput = form.createEl("input", {
-			type: "password",
-			attr: {
-				placeholder: "New password",
-				autocomplete: "new-password",
-			},
+		const { input: firstInput, toggleBtn: firstToggle } = createPasswordField(form, {
+			placeholder: "New password",
+			autocomplete: "new-password",
+			marginBottom: "0.5rem",
 		});
-		firstInput.setCssStyles({ width: "100%", marginBottom: "0.5rem" });
 
-		const confirmInput = form.createEl("input", {
-			type: "password",
-			attr: {
-				placeholder: "Confirm password",
-				autocomplete: "new-password",
-			},
+		const { input: confirmInput, toggleBtn: confirmToggle } = createPasswordField(form, {
+			placeholder: "Confirm password",
+			autocomplete: "new-password",
+			marginBottom: "0.75rem",
 		});
-		confirmInput.setCssStyles({ width: "100%", marginBottom: "0.75rem" });
 
 		const errorEl = form.createDiv({ cls: "mod-warning" });
 		errorEl.setCssStyles({ minHeight: "1.25rem", marginBottom: "0.75rem" });
@@ -219,6 +256,8 @@ export class SetPasswordModal extends Modal {
 			submitBtn.disabled = true;
 			firstInput.disabled = true;
 			confirmInput.disabled = true;
+			firstToggle.disabled = true;
+			confirmToggle.disabled = true;
 			errorEl.setText("");
 
 			void (async () => {
@@ -239,6 +278,8 @@ export class SetPasswordModal extends Modal {
 					submitBtn.disabled = false;
 					firstInput.disabled = false;
 					confirmInput.disabled = false;
+					firstToggle.disabled = false;
+					confirmToggle.disabled = false;
 					if (!this.submitted) {
 						firstInput.focus();
 					}

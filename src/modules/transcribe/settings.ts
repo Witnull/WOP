@@ -1,14 +1,14 @@
 import { App, Notice, Setting } from "obsidian";
 import { addVaultFolderPickerSetting, browseLocalFile } from "../../utils/vaultPickers";
+import { isLlmConfigured, isVlmConfigured, type LlmSettings } from "../llm/settings";
 import {
     testFfmpeg,
-    testLlamaServer,
     testSttServer,
     testYtDlp,
 } from "./pipeline";
 
 export type SttServerKind = "whisper-server" | "openai-compatible";
-export type LlamaMtpMode = "builtin" | "separate" | "off";
+export type ImageCaptureDensity = "balanced" | "high";
 
 export interface TranscribeSettings {
     enabled: boolean;
@@ -27,23 +27,12 @@ export interface TranscribeSettings {
     sttUseMetadataPrompt: boolean;
     sttAudioNormalize: boolean;
     sttCustomGlossary: string;
-    llamaServerPath: string;
-    llamaServerAutoManage: boolean;
-    llamaModelPath: string;
-    llamaMtpMode: LlamaMtpMode;
-    llamaMtpModelPath: string;
-    llamaMtpMax: number;
-    llamaServerUrl: string;
-    llamaNgl: number;
-    llamaFlashAttn: boolean;
-    llamaKvCacheQuant: boolean;
-    llamaContextSize: number;
-    llamaThreads: number;
     highlightBatchSize: number;
     highlightPrompt: string;
+    generateSummary: boolean;
     captureInterestingImages: boolean;
-    llamaMmprojPath: string;
     maxInterestingImages: number;
+    imageCaptureDensity: ImageCaptureDensity;
 }
 
 export const DEFAULT_HIGHLIGHT_PROMPT =
@@ -66,29 +55,19 @@ export const DEFAULT_TRANSCRIBE_SETTINGS: TranscribeSettings = {
     sttUseMetadataPrompt: true,
     sttAudioNormalize: true,
     sttCustomGlossary: "",
-    llamaServerPath: "llama-server.exe",
-    llamaServerAutoManage: true,
-    llamaModelPath: "",
-    llamaMtpMode: "builtin",
-    llamaMtpModelPath: "",
-    llamaMtpMax: 4,
-    llamaServerUrl: "http://127.0.0.1:8080",
-    llamaNgl: 999,
-    llamaFlashAttn: true,
-    llamaKvCacheQuant: true,
-    llamaContextSize: 16384,
-    llamaThreads: 8,
     highlightBatchSize: 80,
     highlightPrompt: DEFAULT_HIGHLIGHT_PROMPT,
+    generateSummary: true,
     captureInterestingImages: false,
-    llamaMmprojPath: "",
-    maxInterestingImages: 8,
+    maxInterestingImages: 16,
+    imageCaptureDensity: "balanced",
 };
 
 interface TranscribeSettingsPluginApi {
     app: App;
     settings: {
         transcribe: TranscribeSettings;
+        llm: LlmSettings;
     };
     saveSettings: () => Promise<void>;
 }
@@ -100,11 +79,6 @@ const EXE_FILTERS = [
 
 const MODEL_FILTERS = [
     { name: "GGUF / GGML models", extensions: ["gguf", "bin"] },
-    { name: "All files", extensions: ["*"] },
-];
-
-const GGUF_FILTERS = [
-    { name: "GGUF models", extensions: ["gguf"] },
     { name: "All files", extensions: ["*"] },
 ];
 
@@ -128,11 +102,6 @@ export function normalizeTranscribeSettings(
 
     const sttServerKind: SttServerKind =
         data?.sttServerKind === "openai-compatible" ? "openai-compatible" : "whisper-server";
-
-    const llamaMtpMode: LlamaMtpMode =
-        data?.llamaMtpMode === "separate" || data?.llamaMtpMode === "off"
-            ? data.llamaMtpMode
-            : "builtin";
 
     const folder = String(data?.targetFolder ?? DEFAULT_TRANSCRIBE_SETTINGS.targetFolder)
         .trim()
@@ -190,34 +159,19 @@ export function normalizeTranscribeSettings(
         sttUseMetadataPrompt: data?.sttUseMetadataPrompt ?? DEFAULT_TRANSCRIBE_SETTINGS.sttUseMetadataPrompt,
         sttAudioNormalize: data?.sttAudioNormalize ?? DEFAULT_TRANSCRIBE_SETTINGS.sttAudioNormalize,
         sttCustomGlossary: String(data?.sttCustomGlossary ?? "").trim(),
-        llamaServerPath:
-            String(data?.llamaServerPath ?? DEFAULT_TRANSCRIBE_SETTINGS.llamaServerPath).trim() ||
-            DEFAULT_TRANSCRIBE_SETTINGS.llamaServerPath,
-        llamaServerAutoManage: data?.llamaServerAutoManage ?? DEFAULT_TRANSCRIBE_SETTINGS.llamaServerAutoManage,
-        llamaModelPath: String(data?.llamaModelPath ?? "").trim(),
-        llamaMtpMode,
-        llamaMtpModelPath: String(data?.llamaMtpModelPath ?? "").trim(),
-        llamaMtpMax: toInt(data?.llamaMtpMax, DEFAULT_TRANSCRIBE_SETTINGS.llamaMtpMax, 1, 16),
-        llamaServerUrl:
-            String(data?.llamaServerUrl ?? DEFAULT_TRANSCRIBE_SETTINGS.llamaServerUrl)
-                .trim()
-                .replace(/\/+$/, "") || DEFAULT_TRANSCRIBE_SETTINGS.llamaServerUrl,
-        llamaNgl: toInt(data?.llamaNgl, DEFAULT_TRANSCRIBE_SETTINGS.llamaNgl, 0, 999),
-        llamaFlashAttn: data?.llamaFlashAttn ?? DEFAULT_TRANSCRIBE_SETTINGS.llamaFlashAttn,
-        llamaKvCacheQuant: data?.llamaKvCacheQuant ?? DEFAULT_TRANSCRIBE_SETTINGS.llamaKvCacheQuant,
-        llamaContextSize: toInt(data?.llamaContextSize, DEFAULT_TRANSCRIBE_SETTINGS.llamaContextSize, 2048, 131072),
-        llamaThreads: toInt(data?.llamaThreads, DEFAULT_TRANSCRIBE_SETTINGS.llamaThreads, 1, 128),
         highlightBatchSize: toInt(data?.highlightBatchSize, DEFAULT_TRANSCRIBE_SETTINGS.highlightBatchSize, 20, 200),
         highlightPrompt: String(data?.highlightPrompt ?? DEFAULT_HIGHLIGHT_PROMPT).trim() || DEFAULT_HIGHLIGHT_PROMPT,
+        generateSummary: data?.generateSummary ?? DEFAULT_TRANSCRIBE_SETTINGS.generateSummary,
         captureInterestingImages:
             data?.captureInterestingImages ?? DEFAULT_TRANSCRIBE_SETTINGS.captureInterestingImages,
-        llamaMmprojPath: String(data?.llamaMmprojPath ?? "").trim(),
         maxInterestingImages: toInt(
             data?.maxInterestingImages,
             DEFAULT_TRANSCRIBE_SETTINGS.maxInterestingImages,
             1,
-            20,
+            60,
         ),
+        imageCaptureDensity:
+            data?.imageCaptureDensity === "high" ? "high" : "balanced",
     };
 }
 
@@ -302,8 +256,9 @@ export class TranscribeSettingsRenderer {
         }
     }
 
-    render(containerEl: HTMLElement, rerender: () => void): void {
+    render(containerEl: HTMLElement, rerender: () => void, openLlmTab?: () => void): void {
         const cfg = this.plugin.settings.transcribe;
+        const llmCfg = this.plugin.settings.llm;
 
         new Setting(containerEl)
             .setName("Enable transcribe pipeline")
@@ -525,189 +480,31 @@ export class TranscribeSettingsRenderer {
                     });
             });
 
-        containerEl.createEl("h4", { text: "Highlighting and vision engine (llama-server)" });
+        containerEl.createEl("h4", { text: "Highlighting and vision engine (shared LLM)" });
+
+        const llmReady = isLlmConfigured(llmCfg);
+        const llmNoticeSetting = new Setting(containerEl)
+            .setName(llmReady ? "Shared LLM engine ready" : "Shared LLM engine not configured")
+            .setDesc(
+                llmReady
+                    ? "Transcribe uses the llama-server configured in the LLM tab for highlighting and vision triage."
+                    : "Configure llama-server in the LLM tab to enable highlighting and vision frame triage.",
+            );
+        if (openLlmTab) {
+            llmNoticeSetting.addButton((btn) =>
+                btn.setButtonText("Open LLM settings").onClick(() => openLlmTab()),
+            );
+        }
 
         new Setting(containerEl)
-            .setName("Auto-start and unload llama-server per job")
-            .setDesc("Start llama-server only after STT unloads, then terminate its process tree when highlighting and vision triage complete.")
+            .setName("Generate structured summary")
+            .setDesc("Use the shared LLM to produce an abstract, key points with reasons, assumptions, challenges, and mentioned entities.")
             .addToggle((toggle) =>
-                toggle.setValue(cfg.llamaServerAutoManage).onChange(async (value) => {
-                    cfg.llamaServerAutoManage = value;
+                toggle.setValue(cfg.generateSummary).onChange(async (value) => {
+                    cfg.generateSummary = value;
                     await this.plugin.saveSettings();
-                    rerender();
                 }),
             );
-
-        if (cfg.llamaServerAutoManage) {
-            this.addFileBrowseSetting(containerEl, {
-                name: "llama-server executable path",
-                desc: "Path to llama-server.exe. Loaded at max GPU layers after STT finishes and killed immediately after.",
-                placeholder: "C:\\path\\to\\llama-server.exe",
-                value: cfg.llamaServerPath,
-                dialogTitle: "Select llama-server executable",
-                filters: EXE_FILTERS,
-                onChange: async (value) => {
-                    cfg.llamaServerPath = value || DEFAULT_TRANSCRIBE_SETTINGS.llamaServerPath;
-                    await this.plugin.saveSettings();
-                },
-                onTest: () => testLlamaServer(cfg),
-            });
-        }
-
-        const urlSetting = new Setting(containerEl)
-            .setName("llama-server base URL")
-            .setDesc("Host and port bound when auto-started (or used directly if auto-manage is off).")
-            .addText((text) => {
-                text.inputEl.addClass("wop-path-input");
-                return text
-                    .setPlaceholder("http://127.0.0.1:8080")
-                    .setValue(cfg.llamaServerUrl)
-                    .onChange(async (value) => {
-                        cfg.llamaServerUrl =
-                            value.trim().replace(/\/+$/, "") || DEFAULT_TRANSCRIBE_SETTINGS.llamaServerUrl;
-                        await this.plugin.saveSettings();
-                    });
-            });
-
-        if (!cfg.llamaServerAutoManage) {
-            urlSetting.addButton((btn) =>
-                btn.setButtonText("Test").onClick(() => {
-                    this.runTestWithButton(btn.buttonEl, () => testLlamaServer(cfg));
-                }),
-            );
-        }
-
-        if (cfg.llamaServerAutoManage) {
-            this.addFileBrowseSetting(containerEl, {
-                name: "Main GGUF model path",
-                desc: "Path to the GGUF model used by llama-server.",
-                placeholder: "C:\\models\\gemma-4-q4_k_m.gguf",
-                value: cfg.llamaModelPath,
-                dialogTitle: "Select main GGUF model",
-                filters: MODEL_FILTERS,
-                onChange: async (value) => {
-                    cfg.llamaModelPath = value;
-                    await this.plugin.saveSettings();
-                },
-            });
-
-            new Setting(containerEl)
-                .setName("MTP (multi-token prediction) mode")
-                .setDesc("Choose whether MTP weights are built into the main GGUF or loaded from a separate GGUF file.")
-                .addDropdown((dropdown) =>
-                    dropdown
-                        .addOption("builtin", "Built-in MTP (same GGUF)")
-                        .addOption("separate", "Separate MTP / draft GGUF")
-                        .addOption("off", "Disabled")
-                        .setValue(cfg.llamaMtpMode)
-                        .onChange(async (value) => {
-                            cfg.llamaMtpMode = value as LlamaMtpMode;
-                            await this.plugin.saveSettings();
-                            rerender();
-                        }),
-                );
-
-            if (cfg.llamaMtpMode === "separate") {
-                this.addFileBrowseSetting(containerEl, {
-                    name: "Separate MTP / draft GGUF path",
-                    desc: "Path to the external MTP or draft GGUF passed via -md.",
-                    placeholder: "C:\\models\\model-mtp-draft.gguf",
-                    value: cfg.llamaMtpModelPath,
-                    dialogTitle: "Select separate MTP / draft GGUF model",
-                    filters: MODEL_FILTERS,
-                    onChange: async (value) => {
-                        cfg.llamaMtpModelPath = value;
-                        await this.plugin.saveSettings();
-                    },
-                });
-            }
-
-            if (cfg.llamaMtpMode !== "off") {
-                new Setting(containerEl)
-                    .setName("MTP n-max (--spec-draft-n-max)")
-                    .setDesc("Passed with --spec-type draft-mtp --spec-draft-n-max N (default: 4).")
-                    .addText((text) => {
-                        text.setValue(String(cfg.llamaMtpMax)).onChange(async (value) => {
-                            if (!value.trim()) {
-                                return;
-                            }
-                            cfg.llamaMtpMax = toInt(value, 4, 1, 16);
-                            await this.plugin.saveSettings();
-                        });
-                        text.inputEl.addEventListener("blur", () => {
-                            text.setValue(String(cfg.llamaMtpMax));
-                        });
-                        return text;
-                    });
-            }
-
-            new Setting(containerEl)
-                .setName("GPU layers (-ngl)")
-                .addText((text) => {
-                    text.setValue(String(cfg.llamaNgl)).onChange(async (value) => {
-                        if (!value.trim()) {
-                            return;
-                        }
-                        cfg.llamaNgl = toInt(value, 999, 0, 999);
-                        await this.plugin.saveSettings();
-                    });
-                    text.inputEl.addEventListener("blur", () => {
-                        text.setValue(String(cfg.llamaNgl));
-                    });
-                    return text;
-                });
-
-            new Setting(containerEl)
-                .setName("Flash attention (-fa on)")
-                .addToggle((toggle) =>
-                    toggle.setValue(cfg.llamaFlashAttn).onChange(async (value) => {
-                        cfg.llamaFlashAttn = value;
-                        await this.plugin.saveSettings();
-                    }),
-                );
-
-            new Setting(containerEl)
-                .setName("Quantize KV cache (q8_0)")
-                .setDesc("Passes --cache-type-k q8_0 --cache-type-v q8_0 to save ~1–1.5 GB VRAM on 8 GB GPUs.")
-                .addToggle((toggle) =>
-                    toggle.setValue(cfg.llamaKvCacheQuant).onChange(async (value) => {
-                        cfg.llamaKvCacheQuant = value;
-                        await this.plugin.saveSettings();
-                    }),
-                );
-
-            new Setting(containerEl)
-                .setName("Context window (-c)")
-                .addText((text) => {
-                    text.setValue(String(cfg.llamaContextSize)).onChange(async (value) => {
-                        if (!value.trim()) {
-                            return;
-                        }
-                        cfg.llamaContextSize = toInt(value, 16384, 2048, 131072);
-                        await this.plugin.saveSettings();
-                    });
-                    text.inputEl.addEventListener("blur", () => {
-                        text.setValue(String(cfg.llamaContextSize));
-                    });
-                    return text;
-                });
-
-            new Setting(containerEl)
-                .setName("CPU physical threads (-t)")
-                .addText((text) => {
-                    text.setValue(String(cfg.llamaThreads)).onChange(async (value) => {
-                        if (!value.trim()) {
-                            return;
-                        }
-                        cfg.llamaThreads = toInt(value, 8, 1, 128);
-                        await this.plugin.saveSettings();
-                    });
-                    text.inputEl.addEventListener("blur", () => {
-                        text.setValue(String(cfg.llamaThreads));
-                    });
-                    return text;
-                });
-        }
 
         new Setting(containerEl)
             .setName("Highlight batch size (sentences)")
@@ -742,7 +539,7 @@ export class TranscribeSettingsRenderer {
 
         new Setting(containerEl)
             .setName("Capture interesting visual frames")
-            .setDesc("Extract scene-change frames on CPU in parallel with STT and triage plots, diagrams, equations, code, and slides using Gemma 4 VLM.")
+            .setDesc("Extract scene-change frames on CPU in parallel with STT and triage plots, diagrams, equations, code, and slides using the vision projector (mmproj) configured in the LLM tab.")
             .addToggle((toggle) =>
                 toggle.setValue(cfg.captureInterestingImages).onChange(async (value) => {
                     cfg.captureInterestingImages = value;
@@ -752,28 +549,40 @@ export class TranscribeSettingsRenderer {
             );
 
         if (cfg.captureInterestingImages) {
-            this.addFileBrowseSetting(containerEl, {
-                name: "Vision projector (mmproj) GGUF path",
-                desc: "Multimodal projector GGUF passed via --mmproj to llama-server when visual frame capture is enabled.",
-                placeholder: "C:\\models\\mmproj-gemma-4-f16.gguf",
-                value: cfg.llamaMmprojPath,
-                dialogTitle: "Select mmproj GGUF file",
-                filters: GGUF_FILTERS,
-                onChange: async (value) => {
-                    cfg.llamaMmprojPath = value;
-                    await this.plugin.saveSettings();
-                },
-            });
+            if (!isVlmConfigured(llmCfg)) {
+                const vlmWarn = new Setting(containerEl)
+                    .setName("Vision projector (mmproj) not configured")
+                    .setDesc("Set the mmproj GGUF path in the LLM tab for visual frame triage.");
+                if (openLlmTab) {
+                    vlmWarn.addButton((btn) =>
+                        btn.setButtonText("Open LLM settings").onClick(() => openLlmTab()),
+                    );
+                }
+            }
+
+            new Setting(containerEl)
+                .setName("Frame capture density")
+                .setDesc("High-density mode samples faster (2 fps, lower scene threshold, 1.2s spacing) for TikTok slideshows and rapid visual explainers. TikTok URLs auto-boost to high-density.")
+                .addDropdown((dd) =>
+                    dd
+                        .addOption("balanced", "Balanced (lectures & YouTube)")
+                        .addOption("high", "High density (slideshows & TikTok)")
+                        .setValue(cfg.imageCaptureDensity)
+                        .onChange(async (value) => {
+                            cfg.imageCaptureDensity = value === "high" ? "high" : "balanced";
+                            await this.plugin.saveSettings();
+                        }),
+                );
 
             new Setting(containerEl)
                 .setName("Max interesting images")
-                .setDesc("Maximum number of VLM-approved frames kept per video (1–20).")
+                .setDesc("Maximum number of VLM-approved frames kept per video (1–60).")
                 .addText((text) => {
                     text.setValue(String(cfg.maxInterestingImages)).onChange(async (value) => {
                         if (!value.trim()) {
                             return;
                         }
-                        cfg.maxInterestingImages = toInt(value, 8, 1, 20);
+                        cfg.maxInterestingImages = toInt(value, 16, 1, 60);
                         await this.plugin.saveSettings();
                     });
                     text.inputEl.addEventListener("blur", () => {

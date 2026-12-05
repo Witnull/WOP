@@ -507,6 +507,9 @@ export function buildFloatingDotHtml(bridgeBaseUrl: string, token: string): stri
     panelRefs = null;
     cardEl.classList.remove("is-open");
     dotEl.style.display = "flex";
+    if (window.innerWidth > 120 || window.innerHeight > 120) {
+      post("/ui/expand", { expanded: false });
+    }
   }
 
   function setView(nextView, modeId) {
@@ -787,29 +790,47 @@ export function buildFloatingDotHtml(bridgeBaseUrl: string, token: string): stri
     }
   }
 
-  // Smooth Pointer Events dragging with rAF throttling and absolute screen coordinates
+  // Smooth Pointer Events dragging driven by the visible dotWindow's rAF
+  // with 1-in-flight backpressure so dragging stays 60fps even when Obsidian is minimized.
   let dragging = false;
   let moved = false;
+  let dragStarted = false;
+  let dragInFlight = false;
+  let dragDirty = false;
+  let dragRafId = null;
   let activePointerId = null;
   let dragStartScreenX = 0;
   let dragStartScreenY = 0;
-  let grabOffsetX = 0;
-  let grabOffsetY = 0;
-  let pendingDragPos = null;
-  let dragRafId = null;
+  let dragOffsetX = 0;
+  let dragOffsetY = 0;
 
-  function flushDrag() {
-    dragRafId = null;
-    if (!pendingDragPos) return;
-    const pos = pendingDragPos;
-    pendingDragPos = null;
-    post("/ui/drag", pos);
+  function scheduleDragTick() {
+    if (!dragStarted || dragInFlight || dragRafId !== null) return;
+    dragRafId = requestAnimationFrame(() => {
+      dragRafId = null;
+      if (!dragStarted || !dragDirty || dragInFlight) return;
+      dragDirty = false;
+      dragInFlight = true;
+      post("/ui/drag", {}).finally(() => {
+        dragInFlight = false;
+        if (dragStarted && dragDirty) {
+          scheduleDragTick();
+        }
+      });
+    });
   }
 
   function endDrag(shouldPersist) {
     if (!dragging) return;
     const wasMoved = moved;
+    const wasDragStarted = dragStarted;
     dragging = false;
+    dragStarted = false;
+    dragDirty = false;
+    if (dragRafId !== null) {
+      cancelAnimationFrame(dragRafId);
+      dragRafId = null;
+    }
     if (activePointerId !== null) {
       try {
         if (dotEl.hasPointerCapture && dotEl.hasPointerCapture(activePointerId)) {
@@ -818,24 +839,25 @@ export function buildFloatingDotHtml(bridgeBaseUrl: string, token: string): stri
       } catch (_) {}
       activePointerId = null;
     }
-    if (dragRafId !== null) {
-      cancelAnimationFrame(dragRafId);
-      flushDrag();
-    }
-    if (shouldPersist && wasMoved) {
-      post("/ui/drag-end", {});
+    if (wasDragStarted) {
+      post("/ui/drag-end", { persist: Boolean(shouldPersist && wasMoved) });
     }
   }
 
   dotEl.addEventListener("pointerdown", (e) => {
     if (e.button !== 0) return;
+    if (view === "collapsed" && (window.innerWidth > 120 || window.innerHeight > 120)) {
+      post("/ui/expand", { expanded: false });
+    }
     dragging = true;
     moved = false;
+    dragStarted = false;
+    dragDirty = false;
     activePointerId = e.pointerId;
     dragStartScreenX = e.screenX;
     dragStartScreenY = e.screenY;
-    grabOffsetX = e.screenX - window.screenX;
-    grabOffsetY = e.screenY - window.screenY;
+    dragOffsetX = Math.round(e.clientX);
+    dragOffsetY = Math.round(e.clientY);
     try {
       dotEl.setPointerCapture(e.pointerId);
     } catch (_) {}
@@ -847,13 +869,19 @@ export function buildFloatingDotHtml(bridgeBaseUrl: string, token: string): stri
       return;
     }
     moved = true;
-    pendingDragPos = {
-      x: Math.round(e.screenX - grabOffsetX),
-      y: Math.round(e.screenY - grabOffsetY),
-    };
-    if (dragRafId === null) {
-      dragRafId = requestAnimationFrame(flushDrag);
+    if (!dragStarted) {
+      dragStarted = true;
+      dragInFlight = true;
+      post("/ui/drag-start", { offsetX: dragOffsetX, offsetY: dragOffsetY }).finally(() => {
+        dragInFlight = false;
+        if (dragStarted && dragDirty) {
+          scheduleDragTick();
+        }
+      });
+      return;
     }
+    dragDirty = true;
+    scheduleDragTick();
   });
 
   dotEl.addEventListener("pointerup", (e) => {
@@ -887,7 +915,6 @@ export function buildFloatingDotHtml(bridgeBaseUrl: string, token: string): stri
   window.addEventListener("blur", () => {
     if (dragging) {
       endDrag(true);
-      moved = false;
     }
     if (view !== "collapsed" && Date.now() - expandedAt > 180) {
       setView("collapsed");

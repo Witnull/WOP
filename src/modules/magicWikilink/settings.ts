@@ -20,7 +20,7 @@ export interface MagicWikilinkSettings {
 
 export const DEFAULT_MAGIC_WIKILINK_SETTINGS: MagicWikilinkSettings = {
     enabled: true,
-    autoConvertOnBoundary: true,
+    autoConvertOnBoundary: false,
     minCharsForSuggest: 2,
     maxSuggestions: 8,
     enableSelectionCreateLink: true,

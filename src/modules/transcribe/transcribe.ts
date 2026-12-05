@@ -1,4 +1,4 @@
-import * as fs from "fs/promises";
+import type * as FsPromisesMod from "fs/promises";
 import {
     App,
     MarkdownView,
@@ -8,17 +8,22 @@ import {
     moment,
     normalizePath,
 } from "obsidian";
+import { lazyNodeModule } from "../../utils/nodeModules";
+
+const fs = lazyNodeModule<typeof FsPromisesMod>("fs/promises");
 import { AssistantDotModule } from "../assistantDot/assistantDot";
 import { safeNoteTitle } from "../../utils/vaultPaths";
 import type { DotActivityState, DotQueueItem } from "../assistantDot/types";
 import {
     CapturedFrameResult,
     formatTimestamp,
+    generateTranscriptSummaryWithLlm,
     isPipelineCancelledError,
     TranscribePipelineRunner,
 } from "./pipeline";
 import { TranscriptReviewView } from "./reviewView";
 import { detachNonMainReviewLeaves, findMainNoteLeaf, openReviewInMainWindow } from "./mainWindowReview";
+import type { LlmSettings } from "../llm/settings";
 import type { TranscribeSettings } from "./settings";
 import {
     CachedTranscriptPayload,
@@ -32,6 +37,7 @@ interface TranscribePluginApi {
     app: App;
     settings: {
         transcribe: TranscribeSettings;
+        llm: LlmSettings;
     };
     registerView: (type: string, creator: (leaf: WorkspaceLeaf) => TranscriptReviewView) => void;
     addCommand: (command: { id: string; name: string; callback: () => void }) => unknown;
@@ -110,6 +116,8 @@ export class TranscribeModule {
                             this.dismissedNotePaths.add(notePath);
                         }
                     },
+                    onGenerateSummary: (title, segments) =>
+                        generateTranscriptSummaryWithLlm(title, segments, this.plugin.settings.llm),
                 }),
         );
 
@@ -624,12 +632,14 @@ export class TranscribeModule {
 
     private async executeJob(job: TranscribeJob): Promise<void> {
         const cfg = this.plugin.settings.transcribe;
+        const llmCfg = this.plugin.settings.llm;
         let stageLabel = "Starting";
 
         try {
             const result = await this.runner.runJob(
                 job.url,
                 cfg,
+                llmCfg,
                 (evt) => {
                     if (this.isDestroyed) {
                         return;
@@ -659,6 +669,7 @@ export class TranscribeModule {
                 sttEngine: cfg.sttServerKind,
                 llmEngine: "llama-server",
                 notePath: job.notePath,
+                summary: result.summary,
                 segments: result.segments,
             };
 

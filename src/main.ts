@@ -1,4 +1,4 @@
-import { Plugin } from "obsidian";
+import { Platform, Plugin } from "obsidian";
 import { MyPluginSettings, WopSettingTab } from "./settings";
 import { normalizeSettings } from "./normalizeSettings";
 import { SlashCommandSuggest } from "./modules/slashCommand/slashCommand";
@@ -14,16 +14,19 @@ import { InstaNoteModule } from "./modules/instaNote/instaNote";
 import { TranscribeModule } from "./modules/transcribe/transcribe";
 
 import { HomepageModule } from "./modules/homepage/homepage";
+import { TranslateModule } from "./modules/translate/translate";
+import { TextFormatModule } from "./modules/textFormat/textFormat";
 
 export default class MyPlugin extends Plugin {
 	settings!: MyPluginSettings;
 	fileTreeColoring!: FileTreeColoringModule;
 	autoFolderRename!: AutoNoteFolderNRenameModule;
-	assistantDot!: AssistantDotModule;
-	instaNote!: InstaNoteModule;
-	transcribe!: TranscribeModule;
+	assistantDot?: AssistantDotModule;
+	instaNote?: InstaNoteModule;
+	transcribe?: TranscribeModule;
 	homepage!: HomepageModule;
-	encryptModule!: PerNoteEncryptModule;
+	translate!: TranslateModule;
+	encryptModule?: PerNoteEncryptModule;
 	private saveQueue: Promise<void> = Promise.resolve();
 	private unloaded = false;
 
@@ -44,23 +47,31 @@ export default class MyPlugin extends Plugin {
 		new MagicWikilinkModule(this).register();
 		new CodeExecutorModule(this).register();
 
-		// Register Assistant Dot host first so mode modules can attach to it.
-		this.assistantDot = new AssistantDotModule(this);
-		this.assistantDot.register();
-
-		this.instaNote = new InstaNoteModule(this);
-		this.instaNote.register();
-
-		this.transcribe = new TranscribeModule(this);
-		this.transcribe.register();
-
 		this.homepage = new HomepageModule(this);
 		this.homepage.register();
 
-		this.encryptModule = PerNoteEncryptModule.getInstance(this);
-		void this.encryptModule.register().catch((err) => {
-			console.error("[WOP] Failed to register perNoteEncrypt module:", err);
-		});
+		this.translate = new TranslateModule(this);
+		this.translate.register();
+
+		new TextFormatModule(this).register();
+
+		// Desktop-only modules are automatically disabled on mobile (iOS/Android).
+		if (Platform.isDesktopApp) {
+			// Register Assistant Dot host first so mode modules can attach to it.
+			this.assistantDot = new AssistantDotModule(this);
+			this.assistantDot.register();
+
+			this.instaNote = new InstaNoteModule(this);
+			this.instaNote.register();
+
+			this.transcribe = new TranscribeModule(this);
+			this.transcribe.register();
+
+			this.encryptModule = PerNoteEncryptModule.getInstance(this);
+			void this.encryptModule.register().catch((err) => {
+				console.error("[WOP] Failed to register perNoteEncrypt module:", err);
+			});
+		}
 
 		// Add plugin settings UI for triggers and command lists.
 		this.addSettingTab(new WopSettingTab(this.app, this));
@@ -68,6 +79,11 @@ export default class MyPlugin extends Plugin {
 
 	onunload() {
 		this.unloaded = true;
+		try {
+			this.translate?.destroy();
+		} catch (err) {
+			console.error("[WOP] Failed to destroy translate module:", err);
+		}
 		try {
 			this.homepage?.destroy();
 		} catch (err) {

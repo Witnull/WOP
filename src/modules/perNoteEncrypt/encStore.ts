@@ -1,6 +1,10 @@
 import { App, FileSystemAdapter, Notice } from "obsidian";
-import * as fs from "fs/promises";
-import * as path from "path";
+import type * as FsPromisesMod from "fs/promises";
+import type * as PathMod from "path";
+import { lazyNodeModule } from "../../utils/nodeModules";
+
+const fs = lazyNodeModule<typeof FsPromisesMod>("fs/promises");
+const path = lazyNodeModule<typeof PathMod>("path");
 
 import { base64ToBytes } from "./crypto";
 import {

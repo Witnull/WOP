@@ -12,8 +12,20 @@ import { normalizeInstaNoteSettings } from "./modules/instaNote/settings";
 import { normalizeTranscribeSettings } from "./modules/transcribe/settings";
 import { normalizeHomepageSettings } from "./modules/homepage/settings";
 import { normalizePerNoteEncryptSettings } from "./modules/perNoteEncrypt/settings";
+import { normalizeLlmSettings } from "./modules/llm/settings";
+import { normalizeTranslateSettings } from "./modules/translate/settings";
+import { normalizeTextFormatSettings } from "./modules/textFormat/settings";
 
 export function normalizeSettings(value: unknown): MyPluginSettings {
+    const raw = value && typeof value === "object" && !Array.isArray(value)
+        ? (value as Record<string, unknown>)
+        : {};
+    const legacyTranscribe = raw.transcribe && typeof raw.transcribe === "object" && !Array.isArray(raw.transcribe)
+        ? (raw.transcribe as Record<string, unknown>)
+        : undefined;
+    const rawLlm = raw.llm && typeof raw.llm === "object" && !Array.isArray(raw.llm)
+        ? (raw.llm as Partial<MyPluginSettings["llm"]>)
+        : undefined;
     const data = mergeSettings(DEFAULT_SETTINGS, value);
     return {
         slash: normalizeSlashSettings(data.slash),
@@ -28,5 +40,8 @@ export function normalizeSettings(value: unknown): MyPluginSettings {
         transcribe: normalizeTranscribeSettings(data.transcribe),
         homepage: normalizeHomepageSettings(data.homepage),
         perNoteEncrypt: normalizePerNoteEncryptSettings(data.perNoteEncrypt),
+        llm: normalizeLlmSettings(rawLlm, legacyTranscribe),
+        translate: normalizeTranslateSettings(data.translate),
+        textFormat: normalizeTextFormatSettings(data.textFormat),
     };
 }

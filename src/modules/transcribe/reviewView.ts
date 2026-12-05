@@ -3,6 +3,7 @@ import {
     CachedTranscriptPayload,
     TranscriptFrame,
     TranscriptSegment,
+    TranscriptSummary,
     VIEW_TYPE_TRANSCRIPT_REVIEW,
 } from "./types";
 
@@ -16,15 +17,21 @@ export interface TranscriptReviewCallbacks {
     getPairedNoteLeaf: (notePath: string) => WorkspaceLeaf | null;
     onPurgeJob: (jobId: string, cachePath: string, notePath: string) => Promise<void>;
     onUserClose?: (notePath: string) => void;
+    onGenerateSummary?: (title: string, segments: TranscriptSegment[]) => Promise<TranscriptSummary | null>;
 }
 
 type FilterMode = "all" | "highlights" | "frames";
+type SummaryViewMode = "abstract" | "points" | "critique";
 
 export class TranscriptReviewView extends ItemView {
     private readonly callbacks: TranscriptReviewCallbacks;
     private viewState: TranscriptReviewViewState | null = null;
     private payload: CachedTranscriptPayload | null = null;
     private filterMode: FilterMode = "all";
+    private summaryViewMode: SummaryViewMode = "abstract";
+    private summaryCollapsed = false;
+    private isGeneratingSummary = false;
+    private pendingJumpTimestamp: string | null = null;
     private floatingQuoteBtn: HTMLButtonElement | null = null;
     private renderSeq = 0;
     private isPurging = false;
@@ -215,6 +222,12 @@ export class TranscriptReviewView extends ItemView {
             });
         }
 
+        if (this.payload.summary) {
+            this.renderSummaryCard(container, this.payload.summary);
+        } else {
+            this.renderMissingSummaryBar(container);
+        }
+
         const listEl = container.createDiv({ cls: "wop-tr-segments" });
         const visibleSegments = this.payload.segments.filter((s) => {
             const hasFrames = (s.images?.length ?? 0) > 0;
@@ -231,6 +244,12 @@ export class TranscriptReviewView extends ItemView {
             this.renderSegment(listEl, seg);
         }
 
+        if (this.pendingJumpTimestamp) {
+            const ts = this.pendingJumpTimestamp;
+            this.pendingJumpTimestamp = null;
+            window.requestAnimationFrame(() => this.scrollToSegmentTimestamp(listEl, ts));
+        }
+
         const footerEl = container.createDiv({ cls: "wop-tr-footer" });
         const purgeBtn = footerEl.createEl("button", {
             cls: "mod-warning wop-tr-purge-btn",
@@ -239,6 +258,245 @@ export class TranscriptReviewView extends ItemView {
         purgeBtn.addEventListener("click", () => {
             void this.completeAndPurge();
         });
+    }
+
+    private renderSummaryCard(parent: HTMLElement, summary: TranscriptSummary): void {
+        const cardEl = parent.createDiv({
+            cls: this.summaryCollapsed ? "wop-tr-summary-card is-collapsed" : "wop-tr-summary-card",
+        });
+
+        const topEl = cardEl.createDiv({ cls: "wop-tr-summary-top" });
+        const leftEl = topEl.createDiv({ cls: "wop-tr-summary-heading" });
+
+        const toggleBtn = leftEl.createEl("button", {
+            cls: "clickable-icon wop-tr-summary-toggle",
+            attr: {
+                type: "button",
+                title: this.summaryCollapsed ? "Expand summary" : "Collapse summary",
+            },
+        });
+        setIcon(toggleBtn, this.summaryCollapsed ? "chevron-right" : "chevron-down");
+        toggleBtn.addEventListener("click", () => {
+            this.summaryCollapsed = !this.summaryCollapsed;
+            this.renderFromPayload();
+        });
+
+        leftEl.createSpan({ cls: "wop-tr-summary-label", text: "Summary" });
+
+        const tabsEl = topEl.createDiv({ cls: "wop-tr-summary-tabs" });
+        const views: Array<{ id: SummaryViewMode; label: string }> = [
+            { id: "abstract", label: "Abstract" },
+            { id: "points", label: `Points (${summary.points.length})` },
+            { id: "critique", label: "Critique" },
+        ];
+        for (const view of views) {
+            const tabBtn = tabsEl.createEl("button", {
+                cls: this.summaryViewMode === view.id ? "wop-tr-summary-tab is-active" : "wop-tr-summary-tab",
+                text: view.label,
+                attr: { type: "button" },
+            });
+            tabBtn.addEventListener("click", () => {
+                this.summaryViewMode = view.id;
+                this.summaryCollapsed = false;
+                this.renderFromPayload();
+            });
+        }
+
+        const insertBtn = topEl.createEl("button", {
+            cls: "wop-tr-summary-insert-btn",
+            text: "+ Insert",
+            attr: { type: "button", title: "Insert structured summary into note" },
+        });
+        insertBtn.addEventListener("click", () => {
+            void this.insertSummaryIntoLeftNote(summary);
+        });
+
+        if (this.callbacks.onGenerateSummary) {
+            const regenBtn = topEl.createEl("button", {
+                cls: "clickable-icon wop-tr-summary-toggle",
+                attr: { type: "button", title: "Regenerate summary" },
+            });
+            regenBtn.disabled = this.isGeneratingSummary;
+            setIcon(regenBtn, "refresh-cw");
+            regenBtn.addEventListener("click", () => {
+                void this.generateAndSaveSummary();
+            });
+        }
+
+        if (this.summaryCollapsed) {
+            return;
+        }
+
+        const bodyEl = cardEl.createDiv({ cls: "wop-tr-summary-body" });
+
+        if (this.summaryViewMode === "abstract") {
+            if (summary.coreThesis) {
+                bodyEl.createDiv({ cls: "wop-tr-summary-section-title", text: "Abstract" });
+                bodyEl.createDiv({ cls: "wop-tr-summary-abstract", text: summary.coreThesis });
+            }
+            if (summary.entities.length > 0) {
+                bodyEl.createDiv({ cls: "wop-tr-summary-section-title", text: "Mentioned entities" });
+                const chipsEl = bodyEl.createDiv({ cls: "wop-tr-summary-entities" });
+                for (const entity of summary.entities) {
+                    chipsEl.createSpan({ cls: "wop-tr-summary-entity", text: entity });
+                }
+            }
+            if (!summary.coreThesis && summary.entities.length === 0) {
+                bodyEl.createDiv({ cls: "wop-tr-summary-empty", text: "No abstract or entities extracted." });
+            }
+            return;
+        }
+
+        if (this.summaryViewMode === "points") {
+            if (summary.points.length === 0) {
+                bodyEl.createDiv({ cls: "wop-tr-summary-empty", text: "No key points extracted." });
+                return;
+            }
+            const listEl = bodyEl.createEl("ul", { cls: "wop-tr-summary-list" });
+            for (const pt of summary.points) {
+                const li = listEl.createEl("li", { cls: "wop-tr-summary-point" });
+                if (pt.timestamp) {
+                    const tsBtn = li.createEl("button", {
+                        cls: "wop-tr-summary-ts-btn",
+                        text: `[${pt.timestamp}]`,
+                        attr: { type: "button", title: `Jump to ${pt.timestamp}` },
+                    });
+                    tsBtn.addEventListener("click", () => {
+                        this.jumpToTimestamp(pt.timestamp!);
+                    });
+                }
+                li.createSpan({ text: pt.text });
+            }
+            return;
+        }
+
+        // Critique view: assumptions & why + what can be challenged
+        if (summary.assumptions.length > 0) {
+            bodyEl.createDiv({ cls: "wop-tr-summary-section-title", text: "Assumptions & why" });
+            const listEl = bodyEl.createEl("ul", { cls: "wop-tr-summary-list" });
+            for (const item of summary.assumptions) {
+                listEl.createEl("li", { text: item });
+            }
+        }
+        if (summary.challenges.length > 0) {
+            bodyEl.createDiv({ cls: "wop-tr-summary-section-title", text: "What can be challenged" });
+            const listEl = bodyEl.createEl("ul", { cls: "wop-tr-summary-list" });
+            for (const item of summary.challenges) {
+                listEl.createEl("li", { text: item });
+            }
+        }
+        if (summary.assumptions.length === 0 && summary.challenges.length === 0) {
+            bodyEl.createDiv({ cls: "wop-tr-summary-empty", text: "No assumptions or challenges extracted." });
+        }
+    }
+
+    private renderMissingSummaryBar(parent: HTMLElement): void {
+        const cardEl = parent.createDiv({ cls: "wop-tr-summary-card is-collapsed" });
+        const topEl = cardEl.createDiv({ cls: "wop-tr-summary-top" });
+        const leftEl = topEl.createDiv({ cls: "wop-tr-summary-heading" });
+        leftEl.createSpan({ cls: "wop-tr-summary-label", text: "Summary" });
+        leftEl.createSpan({
+            cls: "wop-tr-summary-empty",
+            text: this.isGeneratingSummary ? "Generating with shared LLM..." : "Not generated yet.",
+        });
+
+        if (this.callbacks.onGenerateSummary) {
+            const genBtn = topEl.createEl("button", {
+                cls: "mod-cta wop-tr-summary-insert-btn",
+                text: this.isGeneratingSummary ? "Generating..." : "Generate summary",
+                attr: { type: "button" },
+            });
+            genBtn.disabled = this.isGeneratingSummary;
+            genBtn.addEventListener("click", () => {
+                void this.generateAndSaveSummary();
+            });
+        }
+    }
+
+    private async generateAndSaveSummary(): Promise<void> {
+        if (!this.payload || !this.viewState || !this.callbacks.onGenerateSummary || this.isGeneratingSummary) {
+            return;
+        }
+        this.isGeneratingSummary = true;
+        this.renderFromPayload();
+        try {
+            const summary = await this.callbacks.onGenerateSummary(this.payload.title, this.payload.segments);
+            if (!summary) {
+                new Notice("Could not parse summary JSON from LLM output.", 6000);
+                return;
+            }
+            this.payload.summary = summary;
+            this.summaryCollapsed = false;
+            await this.app.vault.adapter.write(this.viewState.cachePath, JSON.stringify(this.payload, null, 2));
+            new Notice("Summary generated.");
+        } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            new Notice(`Failed to generate summary: ${msg}`, 8000);
+        } finally {
+            this.isGeneratingSummary = false;
+            this.renderFromPayload();
+        }
+    }
+
+    private jumpToTimestamp(timestamp: string): void {
+        if (this.filterMode !== "all") {
+            this.filterMode = "all";
+            this.pendingJumpTimestamp = timestamp;
+            this.renderFromPayload();
+            return;
+        }
+        const listEl = this.contentEl.querySelector<HTMLElement>(".wop-tr-segments");
+        if (listEl) {
+            this.scrollToSegmentTimestamp(listEl, timestamp);
+        }
+    }
+
+    private scrollToSegmentTimestamp(listEl: HTMLElement, timestamp: string): void {
+        const segments = Array.from(listEl.querySelectorAll<HTMLElement>(".wop-tr-segment"));
+        const exact = segments.find((el) => el.dataset.timestamp === timestamp);
+        const target = exact ?? segments.find((el) => (el.dataset.timestamp ?? "") >= timestamp) ?? segments[0];
+        if (!target) {
+            return;
+        }
+        target.scrollIntoView({ behavior: "smooth", block: "center" });
+        target.classList.add("is-jump-target");
+        window.setTimeout(() => target.classList.remove("is-jump-target"), 1500);
+    }
+
+    private async insertSummaryIntoLeftNote(summary: TranscriptSummary): Promise<void> {
+        const lines: string[] = ["## Summary", ""];
+        if (summary.coreThesis) {
+            lines.push("### Abstract", summary.coreThesis, "");
+        }
+        if (summary.points.length > 0) {
+            lines.push("### Key points & reasoning");
+            for (const pt of summary.points) {
+                lines.push(pt.timestamp ? `- **[${pt.timestamp}]** ${pt.text}` : `- ${pt.text}`);
+            }
+            lines.push("");
+        }
+        if (summary.assumptions.length > 0) {
+            lines.push("### Assumptions & why");
+            for (const item of summary.assumptions) {
+                lines.push(`- ${item}`);
+            }
+            lines.push("");
+        }
+        if (summary.challenges.length > 0) {
+            lines.push("### What can be challenged");
+            for (const item of summary.challenges) {
+                lines.push(`- ${item}`);
+            }
+            lines.push("");
+        }
+        if (summary.entities.length > 0) {
+            lines.push("### Mentioned entities", summary.entities.map((e) => `\`${e}\``).join(" · "), "");
+        }
+        await this.insertTextIntoPairedNote(
+            `${lines.join("\n")}\n`,
+            "Inserted summary into note.",
+            "Appended summary to note.",
+        );
     }
 
     private renderSegment(parent: HTMLElement, seg: TranscriptSegment): void {

@@ -28,10 +28,17 @@ interface MagicWikilinkPluginApi {
 }
 
 interface WikilinkSuggestionItem {
-    match: SearchResult;
+    kind: "none" | "note";
+    match?: SearchResult;
     title: string;
     path: string;
 }
+
+const NONE_SUGGESTION_ITEM: WikilinkSuggestionItem = {
+    kind: "none",
+    title: "None",
+    path: "Keep as plain text",
+};
 
 const LEADING_PUNCTUATION_RE = /^[("'“‘«„*_~={]+/;
 const URL_TOKEN_RE = /^(?:https?:\/\/|www\.|mailto:)/i;
@@ -118,26 +125,43 @@ class MagicWikilinkSuggest extends EditorSuggest<WikilinkSuggestionItem> {
         for (const file of this.plugin.app.vault.getMarkdownFiles()) {
             const match = fuzzy(file.basename);
             if (match) {
-                matches.push({ title: file.basename, path: file.path, match });
+                matches.push({ kind: "note", title: file.basename, path: file.path, match });
             }
         }
 
-        matches.sort((a, b) => b.match.score - a.match.score || a.title.localeCompare(b.title));
-        return matches.slice(0, settings.maxSuggestions);
+        if (matches.length === 0) {
+            return [];
+        }
+
+        matches.sort((a, b) => (b.match?.score ?? 0) - (a.match?.score ?? 0) || a.title.localeCompare(b.title));
+        return [NONE_SUGGESTION_ITEM, ...matches.slice(0, settings.maxSuggestions)];
     }
 
     renderSuggestion(item: WikilinkSuggestionItem, el: HTMLElement): void {
         const titleEl = el.createEl("div", { cls: "suggestion-title" });
-        renderMatches(titleEl, item.title, item.match.matches);
+        if (item.kind === "note" && item.match) {
+            renderMatches(titleEl, item.title, item.match.matches);
+        } else {
+            titleEl.setText(item.title);
+        }
         el.createEl("div", {
             text: item.path,
             cls: "suggestion-description wop-suggest-alias",
         });
     }
 
-    selectSuggestion(item: WikilinkSuggestionItem): void {
+    selectSuggestion(item: WikilinkSuggestionItem, evt: MouseEvent | KeyboardEvent): void {
         const context = this.context;
         if (!context?.editor) {
+            return;
+        }
+
+        if (item.kind === "none") {
+            this.close();
+            if ("key" in evt && evt.key === "Enter") {
+                context.editor.replaceRange("\n", context.end, context.end);
+                context.editor.setCursor({ line: context.end.line + 1, ch: 0 });
+            }
             return;
         }
 

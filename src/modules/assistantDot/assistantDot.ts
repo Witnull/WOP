@@ -1,6 +1,10 @@
-import * as crypto from "crypto";
-import * as http from "http";
+import type * as CryptoMod from "crypto";
+import type * as HttpMod from "http";
 import { App, Notice, Platform } from "obsidian";
+import { lazyNodeModule } from "../../utils/nodeModules";
+
+const crypto = lazyNodeModule<typeof CryptoMod>("crypto");
+const http = lazyNodeModule<typeof HttpMod>("http");
 import { buildFloatingDotHtml } from "./dotHtml";
 import type { AssistantDotSettings } from "./settings";
 import type {
@@ -32,6 +36,9 @@ interface ElectronBrowserWindowLike {
     isAlwaysOnTop?: () => boolean;
     setAlwaysOnTop: (flag: boolean, level?: string) => void;
     setBounds: (bounds: ElectronBounds) => void;
+    setSize?: (width: number, height: number) => void;
+    setMinimumSize?: (width: number, height: number) => void;
+    setMaximumSize?: (width: number, height: number) => void;
     setPosition?: (x: number, y: number) => void;
     getBounds: () => ElectronBounds;
     setOpacity?: (opacity: number) => void;
@@ -49,6 +56,7 @@ interface ElectronScreenLike {
     getPrimaryDisplay: () => { workArea: ElectronBounds };
     getDisplayMatching?: (bounds: ElectronBounds) => { workArea: ElectronBounds };
     getAllDisplays?: () => Array<{ workArea: ElectronBounds }>;
+    getCursorScreenPoint?: () => { x: number; y: number };
 }
 
 interface ElectronRemoteLike {
@@ -135,15 +143,18 @@ export class AssistantDotModule {
     private readonly plugin: AssistantDotPluginApi;
     private readonly modes = new Map<string, AssistantDotMode>();
     private readonly activityByMode = new Map<string, DotActivityUpdate>();
-    private readonly sseClients = new Set<http.ServerResponse>();
+    private readonly sseClients = new Set<HttpMod.ServerResponse>();
     private readonly bridgeToken = crypto.randomBytes(16).toString("hex");
 
-    private server: http.Server | null = null;
+    private server: HttpMod.Server | null = null;
     private serverStartPromise: Promise<void> | null = null;
     private bridgePort = 0;
     private dotWindow: ElectronBrowserWindowLike | null = null;
     private isExpanded = false;
     private collapsedAnchor: { x: number; y: number } | null = null;
+    private dragGrabOffset: { x: number; y: number } | null = null;
+    private dragRemote: ElectronRemoteLike | null = null;
+    private dragDisplays: ElectronBounds[] = [];
     private destroyed = false;
     private startSeq = 0;
 
@@ -256,6 +267,7 @@ export class AssistantDotModule {
     destroy(): void {
         this.destroyed = true;
         this.startSeq += 1;
+        this.stopDragPolling();
         window.removeEventListener("beforeunload", this.boundBeforeUnload);
         this.destroyDotWindow();
         this.stopBridgeServer();
@@ -291,14 +303,15 @@ export class AssistantDotModule {
     }
 
     private setWindowBounds(win: ElectronBrowserWindowLike, bounds: ElectronBounds): void {
+        const x = Math.round(bounds.x);
+        const y = Math.round(bounds.y);
+        const width = Math.round(bounds.width);
+        const height = Math.round(bounds.height);
         try {
             win.setResizable?.(true);
-            win.setBounds({
-                x: Math.round(bounds.x),
-                y: Math.round(bounds.y),
-                width: Math.round(bounds.width),
-                height: Math.round(bounds.height),
-            });
+            win.setMinimumSize?.(width, height);
+            win.setMaximumSize?.(width, height);
+            win.setBounds({ x, y, width, height });
         } finally {
             try {
                 if (!win.isDestroyed()) {
@@ -403,8 +416,13 @@ export class AssistantDotModule {
             y: clamped.y,
             width: clamped.width,
             height: clamped.height,
+            minWidth: clamped.width,
+            minHeight: clamped.height,
+            maxWidth: clamped.width,
+            maxHeight: clamped.height,
             show: false,
             frame: false,
+            thickFrame: false,
             transparent: true,
             alwaysOnTop: this.plugin.settings.assistantDot.alwaysOnTop,
             skipTaskbar: true,
@@ -412,6 +430,7 @@ export class AssistantDotModule {
             hasShadow: false,
             focusable: true,
             webPreferences: {
+                backgroundThrottling: false,
                 contextIsolation: true,
                 nodeIntegration: false,
             },
@@ -551,7 +570,7 @@ export class AssistantDotModule {
         }
     }
 
-    private handleBridgeRequest(req: http.IncomingMessage, res: http.ServerResponse): void {
+    private handleBridgeRequest(req: HttpMod.IncomingMessage, res: HttpMod.ServerResponse): void {
         req.on("error", () => {
             // Ignore aborted client connections.
         });
@@ -673,24 +692,40 @@ export class AssistantDotModule {
             return;
         }
 
+        if (pathname === "/ui/drag-start") {
+            const offsetX = typeof payload.offsetX === "number" && Number.isFinite(payload.offsetX)
+                ? payload.offsetX
+                : undefined;
+            const offsetY = typeof payload.offsetY === "number" && Number.isFinite(payload.offsetY)
+                ? payload.offsetY
+                : undefined;
+            this.startDragPolling(offsetX, offsetY);
+            return;
+        }
+
         if (pathname === "/ui/drag") {
-            if (
-                typeof payload.x === "number"
-                && typeof payload.y === "number"
-                && Number.isFinite(payload.x)
-                && Number.isFinite(payload.y)
-            ) {
-                this.moveDotTo(payload.x, payload.y);
-            } else {
-                const dx = Number(payload.dx) || 0;
-                const dy = Number(payload.dy) || 0;
-                this.dragDotBy(dx, dy);
+            if (!this.updateDotFromCursor()) {
+                if (
+                    typeof payload.x === "number"
+                    && typeof payload.y === "number"
+                    && Number.isFinite(payload.x)
+                    && Number.isFinite(payload.y)
+                ) {
+                    this.moveDotTo(payload.x, payload.y);
+                } else {
+                    const dx = Number(payload.dx) || 0;
+                    const dy = Number(payload.dy) || 0;
+                    this.dragDotBy(dx, dy);
+                }
             }
             return;
         }
 
         if (pathname === "/ui/drag-end") {
-            this.persistDotPosition();
+            this.stopDragPolling();
+            if (payload.persist !== false) {
+                this.persistDotPosition();
+            }
             return;
         }
 
@@ -731,7 +766,7 @@ export class AssistantDotModule {
         if (!this.dotWindow || this.dotWindow.isDestroyed()) {
             return;
         }
-        if (this.isExpanded === expanded) {
+        if (expanded && this.isExpanded) {
             return;
         }
 
@@ -740,6 +775,7 @@ export class AssistantDotModule {
         const side = this.getCollapsedWindowSize();
 
         if (expanded) {
+            this.stopDragPolling();
             this.collapsedAnchor = { x: current.x, y: current.y };
             const workArea = remote?.screen.getDisplayMatching?.(current)?.workArea
                 ?? remote?.screen.getPrimaryDisplay().workArea
@@ -768,18 +804,125 @@ export class AssistantDotModule {
         }
     }
 
+    private startDragPolling(offsetX?: number, offsetY?: number): void {
+        this.stopDragPolling();
+        if (!this.dotWindow || this.dotWindow.isDestroyed() || this.isExpanded) {
+            return;
+        }
+        const remote = getElectronRemote(window);
+        const cursor = remote?.screen.getCursorScreenPoint?.();
+        if (!remote || !cursor) {
+            return;
+        }
+
+        const side = this.getCollapsedWindowSize();
+        if (offsetX !== undefined && offsetY !== undefined) {
+            this.dragGrabOffset = {
+                x: Math.max(0, Math.min(side, Math.round(offsetX))),
+                y: Math.max(0, Math.min(side, Math.round(offsetY))),
+            };
+        } else {
+            const bounds = this.dotWindow.getBounds();
+            this.dragGrabOffset = {
+                x: cursor.x - bounds.x,
+                y: cursor.y - bounds.y,
+            };
+        }
+
+        // Cache remote & display workAreas once so each drag tick does minimal IPC.
+        this.dragRemote = remote;
+        try {
+            const all = remote.screen.getAllDisplays?.() ?? [];
+            this.dragDisplays = all.length > 0
+                ? all.map((d) => d.workArea)
+                : [remote.screen.getPrimaryDisplay().workArea];
+        } catch {
+            this.dragDisplays = [];
+        }
+
+        // Move immediately; subsequent updates are driven by the visible dotWindow's
+        // rAF-paced /ui/drag requests so dragging never freezes when Obsidian is minimized.
+        this.updateDotFromCursor();
+    }
+
+    private stopDragPolling(): void {
+        this.dragGrabOffset = null;
+        this.dragRemote = null;
+        this.dragDisplays = [];
+    }
+
+    private clampToCachedDisplays(x: number, y: number, side: number): { x: number; y: number } {
+        const rx = Math.round(x);
+        const ry = Math.round(y);
+        if (this.dragDisplays.length === 0) {
+            return { x: rx, y: ry };
+        }
+        const cx = rx + side / 2;
+        const cy = ry + side / 2;
+        const workArea =
+            this.dragDisplays.find((wa) => cx >= wa.x && cx <= wa.x + wa.width && cy >= wa.y && cy <= wa.y + wa.height)
+            ?? this.dragDisplays[0]!;
+        const maxX = workArea.x + Math.max(0, workArea.width - side);
+        const maxY = workArea.y + Math.max(0, workArea.height - side);
+        return {
+            x: Math.max(workArea.x, Math.min(rx, maxX)),
+            y: Math.max(workArea.y, Math.min(ry, maxY)),
+        };
+    }
+
+    private updateDotFromCursor(): boolean {
+        if (!this.dragGrabOffset || !this.dotWindow || this.dotWindow.isDestroyed() || this.isExpanded) {
+            return false;
+        }
+        const cursor = (this.dragRemote ?? getElectronRemote(window))?.screen.getCursorScreenPoint?.();
+        if (!cursor) {
+            return false;
+        }
+        const side = this.getCollapsedWindowSize();
+        const clamped = this.clampToCachedDisplays(
+            cursor.x - this.dragGrabOffset.x,
+            cursor.y - this.dragGrabOffset.y,
+            side,
+        );
+        if (
+            this.collapsedAnchor
+            && this.collapsedAnchor.x === clamped.x
+            && this.collapsedAnchor.y === clamped.y
+        ) {
+            return true;
+        }
+        this.collapsedAnchor = { x: clamped.x, y: clamped.y };
+        this.dotWindow.setBounds({
+            x: clamped.x,
+            y: clamped.y,
+            width: side,
+            height: side,
+        });
+        return true;
+    }
+
     private moveDotTo(x: number, y: number): void {
         if (!this.dotWindow || this.dotWindow.isDestroyed() || this.isExpanded) {
             return;
         }
         const side = this.getCollapsedWindowSize();
         const clamped = this.clampBoundsToWorkArea(x, y, side, side);
-        this.collapsedAnchor = { x: clamped.x, y: clamped.y };
-        if (typeof this.dotWindow.setPosition === "function") {
-            this.dotWindow.setPosition(clamped.x, clamped.y);
-        } else {
-            this.setWindowBounds(this.dotWindow, clamped);
+        if (
+            this.collapsedAnchor
+            && this.collapsedAnchor.x === clamped.x
+            && this.collapsedAnchor.y === clamped.y
+        ) {
+            return;
         }
+        this.collapsedAnchor = { x: clamped.x, y: clamped.y };
+        // Always pass explicit width/height via setBounds (never bare setPosition) to
+        // prevent Electron's Windows DPI rounding bug from growing transparent windows.
+        this.dotWindow.setBounds({
+            x: clamped.x,
+            y: clamped.y,
+            width: side,
+            height: side,
+        });
     }
 
     private dragDotBy(dx: number, dy: number): void {

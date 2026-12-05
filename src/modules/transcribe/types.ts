@@ -25,6 +25,19 @@ export interface TranscriptSegment {
     images?: TranscriptFrame[];
 }
 
+export interface TranscriptSummaryPoint {
+    timestamp?: string;
+    text: string;
+}
+
+export interface TranscriptSummary {
+    coreThesis: string;
+    points: TranscriptSummaryPoint[];
+    assumptions: string[];
+    challenges: string[];
+    entities: string[];
+}
+
 export interface CachedTranscriptPayload {
     jobId: string;
     url: string;
@@ -33,6 +46,7 @@ export interface CachedTranscriptPayload {
     sttEngine: string;
     llmEngine: string;
     notePath?: string;
+    summary?: TranscriptSummary;
     segments: TranscriptSegment[];
 }
 

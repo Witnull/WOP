@@ -1,18 +1,45 @@
-import { ChildProcess, SpawnOptions, spawn } from "child_process";
-import * as fs from "fs/promises";
-import * as os from "os";
-import * as path from "path";
+import type { ChildProcess, SpawnOptions } from "child_process";
+import type * as ChildProcessMod from "child_process";
+import type * as FsPromisesMod from "fs/promises";
+import type * as OsMod from "os";
+import type * as PathMod from "path";
 import { Notice, requestUrl } from "obsidian";
-import type { TranscribeSettings } from "./settings";
-import type { TranscribeJobStatus, TranscriptSegment } from "./types";
+import { lazyNodeModule } from "../../utils/nodeModules";
 
-const UTF8_SPAWN_ENV: NodeJS.ProcessEnv = {
-    ...process.env,
-    PYTHONUTF8: "1",
-    PYTHONIOENCODING: "utf-8",
-    LANG: "C.UTF-8",
-    LC_ALL: "C.UTF-8",
-};
+const childProcess = lazyNodeModule<typeof ChildProcessMod>("child_process");
+const fs = lazyNodeModule<typeof FsPromisesMod>("fs/promises");
+const os = lazyNodeModule<typeof OsMod>("os");
+const path = lazyNodeModule<typeof PathMod>("path");
+const spawn = (
+    command: string,
+    args: readonly string[],
+    options?: SpawnOptions,
+): ChildProcess => childProcess.spawn(command, args, options ?? {});
+import {
+    callLlamaChat,
+    isLlamaServerHealthy,
+    resolveServerEndpoint as resolveLlmServerEndpoint,
+    startManagedLlamaServer,
+    withLlamaServer,
+} from "../llm/llmService";
+import { isLlmConfigured, type LlmSettings } from "../llm/settings";
+import type { TranscribeSettings } from "./settings";
+import type {
+    TranscribeJobStatus,
+    TranscriptSegment,
+    TranscriptSummary,
+    TranscriptSummaryPoint,
+} from "./types";
+
+function getUtf8SpawnEnv(): NodeJS.ProcessEnv {
+    return {
+        ...(typeof process !== "undefined" ? process.env : {}),
+        PYTHONUTF8: "1",
+        PYTHONIOENCODING: "utf-8",
+        LANG: "C.UTF-8",
+        LC_ALL: "C.UTF-8",
+    };
+}
 
 export class PipelineCancelledError extends Error {
     constructor(message = "Transcription cancelled.") {
@@ -43,6 +70,7 @@ export interface PipelineResult {
     title: string;
     segments: TranscriptSegment[];
     frames: CapturedFrameResult[];
+    summary?: TranscriptSummary;
 }
 
 export interface ExecutableTestResult {
@@ -156,6 +184,216 @@ export function parseHighlightedIds(rawText: string): Set<number> {
     return ids;
 }
 
+function stripThinkAndFences(raw: string): string {
+    return raw
+        .replace(/<think>[\s\S]*?<\/think>/gi, "")
+        .replace(/<think>[\s\S]*$/gi, "")
+        .replace(/```(?:json)?\s*/gi, "")
+        .replace(/```/g, "")
+        .trim();
+}
+
+function normalizeStringArray(raw: unknown, maxItems = 12): string[] {
+    if (!Array.isArray(raw)) {
+        return [];
+    }
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const item of raw) {
+        if (typeof item !== "string") {
+            continue;
+        }
+        const cleaned = item.replace(/\s+/g, " ").trim();
+        if (!cleaned || seen.has(cleaned.toLowerCase())) {
+            continue;
+        }
+        seen.add(cleaned.toLowerCase());
+        out.push(cleaned);
+        if (out.length >= maxItems) {
+            break;
+        }
+    }
+    return out;
+}
+
+function normalizeSummaryPoints(raw: unknown): TranscriptSummaryPoint[] {
+    if (!Array.isArray(raw)) {
+        return [];
+    }
+    const out: TranscriptSummaryPoint[] = [];
+    for (const item of raw) {
+        if (typeof item === "string") {
+            const match = item.trim().match(/^\[?(\d{1,2}:\d{2}(?::\d{2})?)\]?\s*[-–:]?\s*(.+)$/);
+            if (match && match[2]) {
+                out.push({ timestamp: match[1], text: match[2].trim() });
+            } else if (item.trim()) {
+                out.push({ text: item.trim() });
+            }
+        } else if (item && typeof item === "object") {
+            const obj = item as { timestamp?: unknown; text?: unknown };
+            const text = typeof obj.text === "string" ? obj.text.replace(/\s+/g, " ").trim() : "";
+            if (!text) {
+                continue;
+            }
+            const ts = typeof obj.timestamp === "string"
+                ? obj.timestamp.replace(/^\[|\]$/g, "").trim()
+                : "";
+            out.push(ts ? { timestamp: ts, text } : { text });
+        }
+        if (out.length >= 12) {
+            break;
+        }
+    }
+    return out;
+}
+
+export function parseTranscriptSummaryJson(rawText: string): TranscriptSummary | null {
+    const cleaned = stripThinkAndFences(rawText);
+    const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
+    if (!jsonMatch) {
+        return null;
+    }
+
+    let parsed: Record<string, unknown>;
+    try {
+        parsed = JSON.parse(jsonMatch[0]) as Record<string, unknown>;
+    } catch {
+        return null;
+    }
+
+    const coreThesis = typeof parsed.coreThesis === "string"
+        ? parsed.coreThesis.replace(/\s+/g, " ").trim()
+        : "";
+    const points = normalizeSummaryPoints(parsed.points);
+    const assumptions = normalizeStringArray(parsed.assumptions, 8);
+    const challenges = normalizeStringArray(parsed.challenges, 8);
+    const entities = normalizeStringArray(parsed.entities, 16);
+
+    if (!coreThesis && points.length === 0 && assumptions.length === 0 && challenges.length === 0 && entities.length === 0) {
+        return null;
+    }
+
+    return {
+        coreThesis,
+        points,
+        assumptions,
+        challenges,
+        entities,
+    };
+}
+
+function buildSummaryTranscriptInput(segments: TranscriptSegment[], maxChars = 12000): string {
+    if (segments.length === 0) {
+        return "";
+    }
+    const totalChars = segments.reduce((sum, s) => sum + s.text.length + s.timestamp.length + 5, 0);
+    if (totalChars <= maxChars) {
+        return segments.map((s) => `[${s.timestamp}] ${s.text}`).join("\n");
+    }
+
+    const selected = new Set<number>();
+    let usedChars = 0;
+
+    for (let i = 0; i < segments.length; i++) {
+        const seg = segments[i];
+        if (!seg || !seg.highlight) {
+            continue;
+        }
+        const lineLen = seg.text.length + seg.timestamp.length + 5;
+        if (usedChars + lineLen > maxChars * 0.7) {
+            break;
+        }
+        selected.add(i);
+        usedChars += lineLen;
+    }
+
+    const step = Math.max(1, Math.floor(segments.length / 80));
+    for (let i = 0; i < segments.length && usedChars < maxChars; i += step) {
+        if (selected.has(i)) {
+            continue;
+        }
+        const seg = segments[i];
+        if (!seg) {
+            continue;
+        }
+        const lineLen = seg.text.length + seg.timestamp.length + 5;
+        if (usedChars + lineLen <= maxChars) {
+            selected.add(i);
+            usedChars += lineLen;
+        }
+    }
+
+    return Array.from(selected)
+        .sort((a, b) => a - b)
+        .map((idx) => {
+            const seg = segments[idx]!;
+            return `[${seg.timestamp}] ${seg.text}`;
+        })
+        .join("\n");
+}
+
+async function generateStructuredSummary(
+    title: string,
+    segments: TranscriptSegment[],
+    baseUrl: string,
+): Promise<TranscriptSummary | null> {
+    const transcriptBlock = buildSummaryTranscriptInput(segments);
+    if (!transcriptBlock) {
+        return null;
+    }
+
+    const prompt = [
+        `Video title: ${title}`,
+        "",
+        "Analyze the timestamped transcript below and return ONLY valid JSON with these exact 5 keys:",
+        "{",
+        '  "coreThesis": "<2-4 sentence research-paper-style abstract: state the core problem/context, central claim or mechanism, and main conclusion clearly with zero fluff>",',
+        '  "points": [{ "timestamp": "MM:SS", "text": "<concise core point paired with its underlying reason/why or evidence>" }],',
+        '  "assumptions": ["<implicit or explicit premise assumed by the speaker and why the argument depends on it>"],',
+        '  "challenges": ["<what can be challenged: blind spots, counterarguments, missing evidence, or edge cases>"],',
+        '  "entities": ["<notable people, tools, frameworks, papers, concepts, or organizations mentioned>"]',
+        "}",
+        "",
+        "Keep every item concise, high-signal, and non-redundant (max 8 points, max 5 assumptions, max 5 challenges, max 12 entities).",
+        "",
+        "Transcript:",
+        transcriptBlock,
+    ].join("\n");
+
+    const raw = await callLlamaChat(
+        baseUrl,
+        [
+            {
+                role: "system",
+                content:
+                    "You synthesize video transcripts into concise, structured, low-noise analytical JSON. Return strictly a single JSON object.",
+            },
+            {
+                role: "user",
+                content: prompt,
+            },
+        ],
+        { temperature: 0.2, maxTokens: 8192 },
+    );
+
+    return parseTranscriptSummaryJson(raw);
+}
+
+export async function generateTranscriptSummaryWithLlm(
+    title: string,
+    segments: TranscriptSegment[],
+    llmSettings: LlmSettings,
+): Promise<TranscriptSummary | null> {
+    if (!isLlmConfigured(llmSettings)) {
+        throw new Error("Configure the shared LLM engine in WOP → LLM settings first.");
+    }
+    return withLlamaServer(
+        llmSettings,
+        { includeVision: false },
+        (baseUrl) => generateStructuredSummary(title, segments, baseUrl),
+    );
+}
+
 function parseVlmTriageJson(rawText: string): VlmTriageDecision | null {
     const cleaned = rawText
         .replace(/<think>[\s\S]*?<\/think>/gi, "")
@@ -176,9 +414,9 @@ function parseVlmTriageJson(rawText: string): VlmTriageDecision | null {
             }
             const interesting = parsed.interesting === true;
             const rawKind = typeof parsed.kind === "string" ? parsed.kind.trim().toLowerCase() : "none";
-            const kind = VALID_FRAME_KINDS.has(rawKind) ? rawKind : "none";
+            const kind = VALID_FRAME_KINDS.has(rawKind) ? rawKind : (interesting ? "concept" : "none");
             const caption = typeof parsed.caption === "string" ? parsed.caption.replace(/\s+/g, " ").trim() : "";
-            return { interesting: interesting && kind !== "none", kind, caption };
+            return { interesting: interesting && Boolean(caption), kind, caption };
         } catch {
             return null;
         }
@@ -204,7 +442,7 @@ function spawnCommand(
 ): ChildProcess {
     const baseOptions: SpawnOptions = {
         windowsHide: true,
-        env: UTF8_SPAWN_ENV,
+        env: getUtf8SpawnEnv(),
         ...options,
     };
 
@@ -582,59 +820,7 @@ export async function testSttServer(settings: TranscribeSettings): Promise<Execu
     return { ok: false, message: `STT server unreachable at ${origin} (HTTP ${rootRes.status}).` };
 }
 
-export async function testLlamaServer(settings: TranscribeSettings): Promise<ExecutableTestResult> {
-    const checks: string[] = [];
-
-    if (settings.llamaServerAutoManage) {
-        if (!settings.llamaServerPath) {
-            return { ok: false, message: "llama-server executable path is empty." };
-        }
-        const ver = await runQuickCommand(settings.llamaServerPath, ["--version"]);
-        if (ver.code !== 0) {
-            return { ok: false, message: `llama-server failed: ${ver.stderr.trim() || `exit ${String(ver.code)}`}` };
-        }
-        checks.push("llama-server binary OK");
-
-        if (!(await fileExists(settings.llamaModelPath))) {
-            return { ok: false, message: `Main GGUF model not found: ${settings.llamaModelPath || "(empty)"}` };
-        }
-        checks.push(`model=${path.basename(settings.llamaModelPath)}`);
-
-        if (settings.llamaMtpMode === "separate") {
-            if (!(await fileExists(settings.llamaMtpModelPath))) {
-                return {
-                    ok: false,
-                    message: `Separate MTP GGUF not found: ${settings.llamaMtpModelPath || "(empty)"}`,
-                };
-            }
-            checks.push(`MTP=${path.basename(settings.llamaMtpModelPath)} (n-max ${settings.llamaMtpMax})`);
-        } else if (settings.llamaMtpMode === "builtin") {
-            checks.push(`built-in MTP (n-max ${settings.llamaMtpMax})`);
-        }
-        if (settings.llamaKvCacheQuant) {
-            checks.push("KV q8_0");
-        }
-        if (settings.captureInterestingImages) {
-            if (!settings.llamaMmprojPath.trim()) {
-                return { ok: false, message: "Visual frame capture is enabled, but mmproj GGUF path is empty." };
-            }
-            if (!(await fileExists(settings.llamaMmprojPath))) {
-                return { ok: false, message: `mmproj GGUF not found: ${settings.llamaMmprojPath}` };
-            }
-            checks.push(`mmproj=${path.basename(settings.llamaMmprojPath)}`);
-        }
-        return { ok: true, message: checks.join(" • ") };
-    }
-
-    const endpoint = `${settings.llamaServerUrl.replace(/\/+$/, "")}/health`;
-    const res = await requestUrl({ url: endpoint, method: "GET", throw: false });
-    if (res.status === 200) {
-        return { ok: true, message: `External llama-server healthy at ${settings.llamaServerUrl}.` };
-    }
-    return { ok: false, message: `llama-server health check failed (HTTP ${res.status}) at ${endpoint}.` };
-}
-
-function buildSttServerArgs(settings: TranscribeSettings, host: string, port: string): string[] {
+function buildSttServerArgs(settings: TranscribeSettings, host: string, port: string, threads: number): string[] {
     const args = [
         "-m",
         settings.sttModelPath,
@@ -643,63 +829,11 @@ function buildSttServerArgs(settings: TranscribeSettings, host: string, port: st
         "--port",
         port,
         "-t",
-        String(settings.llamaThreads),
+        String(threads),
     ];
 
     if (settings.sttServerKind === "whisper-server" && settings.sttVadModelPath.trim()) {
         args.push("--vad", "--vad-model", settings.sttVadModelPath.trim());
-    }
-
-    return args;
-}
-
-function buildLlamaServerArgs(settings: TranscribeSettings, host: string, port: string): string[] {
-    const args = [
-        "-m",
-        settings.llamaModelPath,
-        "--host",
-        host,
-        "--port",
-        port,
-        "-ngl",
-        String(settings.llamaNgl),
-        "-c",
-        String(settings.llamaContextSize),
-        "-t",
-        String(settings.llamaThreads),
-    ];
-
-    if (settings.llamaFlashAttn) {
-        args.push("-fa", "on");
-    }
-
-    if (settings.llamaKvCacheQuant) {
-        args.push("--cache-type-k", "q8_0", "--cache-type-v", "q8_0");
-    }
-
-    if (settings.captureInterestingImages && settings.llamaMmprojPath.trim()) {
-        args.push("--mmproj", settings.llamaMmprojPath.trim());
-    }
-
-    // Latest llama.cpp speculative MTP flags: --spec-type draft-mtp & --spec-draft-n-max.
-    if (settings.llamaMtpMode === "separate" && settings.llamaMtpModelPath) {
-        args.push(
-            "-md",
-            settings.llamaMtpModelPath,
-            "--spec-type",
-            "draft-mtp",
-            "--spec-draft-ngl",
-            String(settings.llamaNgl),
-            "--spec-draft-n-max",
-            String(settings.llamaMtpMax),
-        );
-    } else if (settings.llamaMtpMode === "builtin") {
-        args.push(
-            "--spec-type",
-            "draft-mtp",
-            "--spec-draft-n-max",
-            String(settings.llamaMtpMax),
-        );
     }
 
     return args;
@@ -977,6 +1111,7 @@ export class TranscribePipelineRunner {
     async runJob(
         url: string,
         settings: TranscribeSettings,
+        llmSettings: LlmSettings,
         onProgress: (evt: PipelineProgressEvent) => void,
         onBeforeCleanup?: (result: PipelineResult) => Promise<void>,
     ): Promise<PipelineResult> {
@@ -1002,7 +1137,7 @@ export class TranscribePipelineRunner {
             this.assertNotCancelled();
             const parallelWorkers = await resolveSttParallelWorkers(settings);
             this.assertNotCancelled();
-            const wantFrames = settings.captureInterestingImages && Boolean(settings.llamaMmprojPath.trim());
+            const wantFrames = settings.captureInterestingImages && Boolean(llmSettings.llamaMmprojPath.trim());
 
             onProgress({
                 status: "transcribing",
@@ -1017,6 +1152,7 @@ export class TranscribePipelineRunner {
                 audioPath,
                 tempDir,
                 settings,
+                llmSettings.llamaThreads,
                 parallelWorkers,
                 metadata.initialPrompt,
                 (sttPct) => {
@@ -1048,10 +1184,12 @@ export class TranscribePipelineRunner {
             // Stage 4 & 5: Load llama-server (with optional --mmproj + KV q8_0) -> highlight + VLM triage -> unload (78% -> 99%)
             this.assertNotCancelled();
             onProgress({ status: "highlighting", progress: 79, stageLabel: "Loading llama-server", title });
-            const { segments, frames } = await this.runHighlightingAndVision(
+            const { segments, frames, summary } = await this.runHighlightingAndVision(
                 rawSegments,
                 candidateFrames,
                 settings,
+                llmSettings,
+                title,
                 (hlPct, label) => {
                     const mapped = 80 + (hlPct / 100) * 18;
                     onProgress({ status: "highlighting", progress: mapped, stageLabel: label, title });
@@ -1063,7 +1201,7 @@ export class TranscribePipelineRunner {
             await this.killAll();
 
             this.assertNotCancelled();
-            const result: PipelineResult = { title, segments, frames };
+            const result: PipelineResult = { title, segments, frames, summary };
             if (onBeforeCleanup) {
                 await onBeforeCleanup(result);
             }
@@ -1258,13 +1396,14 @@ export class TranscribePipelineRunner {
     private async startManagedSttServer(
         settings: TranscribeSettings,
         endpoint: { host: string; port: string; baseUrl: string },
+        threads: number,
     ): Promise<ChildProcess> {
         this.assertNotCancelled();
         if (!settings.sttModelPath.trim()) {
             throw new Error("Configure the STT GGML/GGUF model path in WOP → Transcribe settings.");
         }
 
-        const args = buildSttServerArgs(settings, endpoint.host, endpoint.port);
+        const args = buildSttServerArgs(settings, endpoint.host, endpoint.port, threads);
         const serverProc = spawnCommand(settings.sttServerPath, args, {
             stdio: ["ignore", "ignore", "pipe"],
         });
@@ -1399,6 +1538,7 @@ export class TranscribePipelineRunner {
         audioPath: string,
         tempDir: string,
         settings: TranscribeSettings,
+        threads: number,
         parallelWorkers: number,
         initialPrompt: string,
         onPercent: (pct: number) => void,
@@ -1425,7 +1565,7 @@ export class TranscribePipelineRunner {
         try {
             if (settings.sttServerAutoManage && !(await this.isSttServerHealthy(endpoint.baseUrl))) {
                 this.assertNotCancelled();
-                managedSttServer = await this.startManagedSttServer(settings, endpoint);
+                managedSttServer = await this.startManagedSttServer(settings, endpoint, threads);
             }
             this.assertNotCancelled();
             onPercent(25);
@@ -1507,54 +1647,112 @@ export class TranscribePipelineRunner {
         tempDir: string,
         settings: TranscribeSettings,
     ): Promise<RawFrameCandidate[]> {
+        let tempVideoPath: string | null = null;
         try {
             this.assertNotCancelled();
-            const streamRes = await this.spawnTracked(settings.ytDlpPath, [
-                "-f",
-                "bestvideo[height<=720][ext=mp4]/best[height<=720]",
-                "--get-url",
-                "--no-playlist",
-                url,
-            ]);
-            const videoUrl = streamRes.stdout
-                .split(/\r?\n/)
-                .map((l) => l.trim())
-                .find((l) => /^https?:\/\//i.test(l));
-            if (!videoUrl) {
-                return [];
-            }
+            const isShortFormPlatform = /(?:tiktok\.com|vt\.tiktok\.com|vm\.tiktok\.com|youtube\.com\/shorts|instagram\.com\/reel)/i.test(url);
+            const highDensity = settings.imageCaptureDensity === "high" || isShortFormPlatform;
+            const maxApproved = Math.max(1, Math.min(60, settings.maxInterestingImages));
+
+            const sampleFps = highDensity ? 2 : 1;
+            const sceneThreshold = highDensity ? "0.16" : "0.28";
+            const minGapSec = highDensity ? 1.2 : 4.0;
+            const mseThreshold = highDensity ? 75 : 110;
+            const maxCandidates = highDensity
+                ? Math.max(40, Math.min(90, maxApproved * 2))
+                : Math.max(20, Math.min(60, maxApproved * 2));
 
             const framesDir = path.join(tempDir, "frames");
             await fs.mkdir(framesDir, { recursive: true });
             const outPattern = path.join(framesDir, "cand_%04d.jpg");
+            // Handle both 16:9 landscape and 9:16 vertical (TikTok) frames cleanly, always including frame 0 (opening slide).
+            const vfFilter = `fps=${sampleFps},select='eq(n,0)+gt(scene,${sceneThreshold})',scale='min(1024,iw)':'min(1024,ih)':force_original_aspect_ratio=decrease,showinfo`;
 
-            const timestamps: number[] = [];
-            await this.spawnTracked(
-                settings.ffmpegPath,
-                [
-                    "-i",
-                    videoUrl,
-                    "-vf",
-                    "fps=1,select='gt(scene,0.32)',scale='min(1024,iw)':-2,showinfo",
-                    "-vsync",
-                    "vfr",
-                    "-q:v",
-                    "3",
-                    outPattern,
-                ],
-                {
-                    onStderrLine: (line) => {
-                        const match = line.match(/pts_time:([\d.]+)/);
-                        const rawPts = match?.[1];
-                        if (rawPts) {
-                            const val = Number(rawPts);
-                            if (Number.isFinite(val)) {
-                                timestamps.push(val);
+            const runFfmpegOnInput = async (inputSource: string): Promise<number[]> => {
+                const timestamps: number[] = [];
+                await this.spawnTracked(
+                    settings.ffmpegPath,
+                    [
+                        "-i",
+                        inputSource,
+                        "-vf",
+                        vfFilter,
+                        "-vsync",
+                        "vfr",
+                        "-q:v",
+                        "3",
+                        outPattern,
+                    ],
+                    {
+                        onStderrLine: (line) => {
+                            const match = line.match(/pts_time:([\d.]+)/);
+                            const rawPts = match?.[1];
+                            if (rawPts) {
+                                const val = Number(rawPts);
+                                if (Number.isFinite(val)) {
+                                    timestamps.push(val);
+                                }
                             }
-                        }
+                        },
                     },
-                },
-            );
+                );
+                return timestamps;
+            };
+
+            let timestamps: number[] = [];
+            let extracted = false;
+
+            // Fast path: direct seekable stream URL (supports vertical 9:16 TikTok up to 1080x1920 and 16:9 up to 1080p).
+            try {
+                const streamRes = await this.spawnTracked(settings.ytDlpPath, [
+                    "-f",
+                    "bestvideo[width<=1080][height<=1920][ext=mp4]/best[height<=1920]/best",
+                    "--get-url",
+                    "--no-playlist",
+                    url,
+                ]);
+                const videoUrl = streamRes.stdout
+                    .split(/\r?\n/)
+                    .map((l) => l.trim())
+                    .find((l) => /^https?:\/\//i.test(l));
+                if (videoUrl) {
+                    timestamps = await runFfmpegOnInput(videoUrl);
+                    const initialFiles = (await fs.readdir(framesDir)).filter((n) => /^cand_\d+\.jpg$/i.test(n));
+                    extracted = initialFiles.length > 0;
+                }
+            } catch (streamErr) {
+                if (isPipelineCancelledError(streamErr) || this.cancelled) {
+                    throw streamErr;
+                }
+                // Fall back to local temp video download below (needed for TikTok CDN headers/slideshows).
+            }
+
+            // Fallback path: download compact video locally if remote stream URL failed or yielded 0 frames.
+            if (!extracted) {
+                this.assertNotCancelled();
+                const videoTemplate = path.join(tempDir, "video.%(ext)s");
+                const dlArgs = [
+                    "--no-playlist",
+                    "-f",
+                    "best[width<=1080][height<=1920]/best",
+                    "-o",
+                    videoTemplate,
+                ];
+                if (settings.ffmpegPath && settings.ffmpegPath !== "ffmpeg") {
+                    dlArgs.push("--ffmpeg-location", settings.ffmpegPath);
+                }
+                dlArgs.push(url);
+                await this.spawnTracked(settings.ytDlpPath, dlArgs);
+                const tempEntries = await fs.readdir(tempDir);
+                const videoFile = tempEntries.find(
+                    (name) => name.startsWith("video.") && !/\.(part|ytdl|tmp)$/i.test(name),
+                );
+                if (!videoFile) {
+                    return [];
+                }
+                tempVideoPath = path.join(tempDir, videoFile);
+                timestamps = await runFfmpegOnInput(tempVideoPath);
+            }
 
             this.assertNotCancelled();
             const entries = (await fs.readdir(framesDir))
@@ -1567,32 +1765,32 @@ export class TranscribePipelineRunner {
                 if (!name) {
                     continue;
                 }
-                const ts = timestamps[i] ?? i * 10;
+                const ts = timestamps[i] ?? i * minGapSec;
                 rawCandidates.push({
                     filePath: path.join(framesDir, name),
                     timestampSec: ts,
                 });
             }
 
-            // Deduplicate on CPU: minimum 6-second spacing + 16x9 rawgray luminance MSE check, capped at 15 candidates.
+            // Deduplicate on CPU: density-aware spacing + 16x16 rawgray luminance MSE check (works for both portrait & landscape).
             const kept: RawFrameCandidate[] = [];
             const keptThumbs: Buffer[] = [];
 
             for (const cand of rawCandidates) {
                 this.assertNotCancelled();
                 const last = kept[kept.length - 1];
-                if (last && cand.timestampSec - last.timestampSec < 6) {
+                if (last && cand.timestampSec - last.timestampSec < minGapSec) {
                     continue;
                 }
                 let thumb: Buffer | null = null;
                 try {
                     const grayRes = await runQuickCommandBinary(
                         settings.ffmpegPath,
-                        ["-i", cand.filePath, "-vf", "scale=16:9,format=gray", "-f", "rawvideo", "-"],
+                        ["-i", cand.filePath, "-vf", "scale=16:16,format=gray", "-f", "rawvideo", "-"],
                         6000,
                     );
-                    if (grayRes.code === 0 && grayRes.stdout.length >= 144) {
-                        thumb = grayRes.stdout.subarray(0, 144);
+                    if (grayRes.code === 0 && grayRes.stdout.length >= 256) {
+                        thumb = grayRes.stdout.subarray(0, 256);
                     }
                 } catch {
                     // If thumbnail extraction fails, keep candidate based on spacing alone.
@@ -1600,7 +1798,7 @@ export class TranscribePipelineRunner {
 
                 if (thumb) {
                     const validThumb = thumb;
-                    const isNearDup = keptThumbs.some((prevThumb) => computeGrayMse(prevThumb, validThumb) < 120);
+                    const isNearDup = keptThumbs.some((prevThumb) => computeGrayMse(prevThumb, validThumb) < mseThreshold);
                     if (isNearDup) {
                         continue;
                     }
@@ -1609,14 +1807,14 @@ export class TranscribePipelineRunner {
                 kept.push(cand);
             }
 
-            if (kept.length <= 15) {
+            if (kept.length <= maxCandidates) {
                 return kept;
             }
 
-            // Uniformly sample down to 15 candidates across the video timeline.
+            // Uniformly sample down to maxCandidates across the video timeline.
             const sampled: RawFrameCandidate[] = [];
-            for (let i = 0; i < 15; i++) {
-                const idx = Math.min(kept.length - 1, Math.floor((i * kept.length) / 15));
+            for (let i = 0; i < maxCandidates; i++) {
+                const idx = Math.min(kept.length - 1, Math.floor((i * kept.length) / maxCandidates));
                 const item = kept[idx];
                 if (item) {
                     sampled.push(item);
@@ -1629,107 +1827,52 @@ export class TranscribePipelineRunner {
             }
             // Gracefully skip frame capture on stream/ffmpeg errors without failing the transcript.
             return [];
-        }
-    }
-
-    private async isLlamaServerHealthy(baseUrl: string): Promise<boolean> {
-        try {
-            const res = await requestUrl({
-                url: `${baseUrl.replace(/\/+$/, "")}/health`,
-                method: "GET",
-                throw: false,
-            });
-            return res.status === 200;
-        } catch {
-            return false;
-        }
-    }
-
-    private async startManagedLlamaServer(
-        settings: TranscribeSettings,
-        endpoint: { host: string; port: string; baseUrl: string },
-    ): Promise<ChildProcess> {
-        this.assertNotCancelled();
-        if (!settings.llamaModelPath) {
-            throw new Error("Configure the main GGUF model path in WOP → Transcribe settings.");
-        }
-        if (settings.llamaMtpMode === "separate" && !settings.llamaMtpModelPath) {
-            throw new Error("Configure the separate MTP GGUF path in WOP → Transcribe settings.");
-        }
-
-        const args = buildLlamaServerArgs(settings, endpoint.host, endpoint.port);
-        const serverProc = spawnCommand(settings.llamaServerPath, args, {
-            stdio: ["ignore", "ignore", "pipe"],
-        });
-        this.activeProcesses.add(serverProc);
-
-        let stderrTail = "";
-        serverProc.stderr?.on("data", (chunk: Buffer) => {
-            stderrTail = (stderrTail + chunk.toString("utf8")).slice(-600);
-        });
-
-        let exitedEarly = false;
-        let spawnErrorMsg = "";
-        serverProc.on("error", (err) => {
-            exitedEarly = true;
-            spawnErrorMsg = formatSpawnError(settings.llamaServerPath, err);
-            this.activeProcesses.delete(serverProc);
-        });
-        serverProc.on("exit", () => {
-            exitedEarly = true;
-            this.activeProcesses.delete(serverProc);
-        });
-
-        const deadline = Date.now() + 90000;
-        while (Date.now() < deadline) {
-            if (this.cancelled) {
-                this.activeProcesses.delete(serverProc);
-                await killProcessTree(serverProc, true);
-                throw new PipelineCancelledError();
+        } finally {
+            if (tempVideoPath) {
+                await fs.rm(tempVideoPath, { force: true }).catch(() => undefined);
             }
-            if (exitedEarly) {
-                throw new Error(spawnErrorMsg || `llama-server exited during startup: ${stderrTail}`);
-            }
-            if (await this.isLlamaServerHealthy(endpoint.baseUrl)) {
-                return serverProc;
-            }
-            await new Promise((resolve) => setTimeout(resolve, 500));
         }
-
-        this.activeProcesses.delete(serverProc);
-        await killProcessTree(serverProc, true);
-        throw new Error(`Timed out waiting for llama-server to become healthy: ${stderrTail}`);
     }
 
     private async runHighlightingAndVision(
         segments: TranscriptSegment[],
         candidateFrames: RawFrameCandidate[],
         settings: TranscribeSettings,
+        llmSettings: LlmSettings,
+        title: string,
         onPercent: (pct: number, label: string) => void,
-    ): Promise<{ segments: TranscriptSegment[]; frames: CapturedFrameResult[] }> {
+    ): Promise<{ segments: TranscriptSegment[]; frames: CapturedFrameResult[]; summary?: TranscriptSummary }> {
         this.assertNotCancelled();
-        if (segments.length === 0 && candidateFrames.length === 0) {
+        if ((segments.length === 0 && candidateFrames.length === 0) || !isLlmConfigured(llmSettings)) {
             onPercent(100, "Done");
             return { segments, frames: [] };
         }
 
         let managedServer: ChildProcess | null = null;
-        const managedEndpoint = settings.llamaServerAutoManage
-            ? resolveServerEndpoint(settings.llamaServerUrl, "http://127.0.0.1:8080", "8080")
+        const managedEndpoint = llmSettings.llamaServerAutoManage
+            ? resolveLlmServerEndpoint(llmSettings.llamaServerUrl, "http://127.0.0.1:8080", "8080")
             : null;
         const effectiveBaseUrl = managedEndpoint
             ? managedEndpoint.baseUrl
-            : settings.llamaServerUrl.replace(/\/+$/, "");
+            : llmSettings.llamaServerUrl.replace(/\/+$/, "");
 
         try {
-            if (managedEndpoint && !(await this.isLlamaServerHealthy(managedEndpoint.baseUrl))) {
+            if (managedEndpoint && !(await isLlamaServerHealthy(managedEndpoint.baseUrl))) {
                 this.assertNotCancelled();
                 onPercent(5, "Loading llama-server (max GPU)");
-                managedServer = await this.startManagedLlamaServer(settings, managedEndpoint);
+                managedServer = await startManagedLlamaServer(llmSettings, managedEndpoint, {
+                    includeVision: settings.captureInterestingImages && Boolean(llmSettings.llamaMmprojPath.trim()),
+                    isCancelled: () => this.cancelled,
+                    onSpawn: (proc) => this.activeProcesses.add(proc),
+                    onExit: (proc) => this.activeProcesses.delete(proc),
+                });
             }
 
-            const wantVlm = settings.captureInterestingImages && candidateFrames.length > 0;
-            const highlightWeight = wantVlm ? 65 : 90;
+            const wantVlm =
+                settings.captureInterestingImages
+                && candidateFrames.length > 0
+                && (!llmSettings.llamaServerAutoManage || Boolean(llmSettings.llamaMmprojPath.trim()));
+            const highlightWeight = wantVlm ? 58 : settings.generateSummary ? 78 : 90;
 
             const batchSize = Math.max(20, settings.highlightBatchSize);
             const totalBatches = Math.ceil(segments.length / batchSize);
@@ -1778,52 +1921,118 @@ export class TranscribePipelineRunner {
 
             const keptFrames: CapturedFrameResult[] = [];
             if (wantVlm) {
-                const maxFrames = Math.max(1, Math.min(20, settings.maxInterestingImages));
-                for (let i = 0; i < candidateFrames.length; i++) {
-                    this.assertNotCancelled();
-                    if (keptFrames.length >= maxFrames) {
-                        break;
-                    }
-                    const cand = candidateFrames[i];
-                    if (!cand) {
-                        continue;
-                    }
-                    onPercent(
-                        75 + ((i + 1) / candidateFrames.length) * 24,
-                        `Gemma 4 VLM frame triage (${i + 1}/${candidateFrames.length})`,
-                    );
-                    const contextText = scoredSegments
-                        .filter((s) => Math.abs(s.startSec - cand.timestampSec) <= 20)
-                        .map((s) => `[${s.timestamp}] ${s.text}`)
-                        .join(" ")
-                        .slice(0, 420);
+                const maxFrames = Math.max(1, Math.min(60, settings.maxInterestingImages));
+                const results: Array<CapturedFrameResult | null> = candidateFrames.map(() => null);
+                const concurrency = Math.min(4, candidateFrames.length);
+                let nextIndex = 0;
+                let completedCount = 0;
+                let approvedCount = 0;
+                let vlmErrorCount = 0;
+                let lastVlmError = "";
+                let fatalError: unknown = null;
 
-                    try {
-                        const decision = await this.triageFrameWithVlm(
-                            cand.filePath,
-                            cand.timestampSec,
-                            contextText,
-                            effectiveBaseUrl,
-                        );
-                        if (decision && decision.interesting && decision.caption) {
-                            keptFrames.push({
-                                tempFilePath: cand.filePath,
-                                timestampSec: cand.timestampSec,
-                                kind: decision.kind,
-                                caption: decision.caption,
-                            });
+                const workerLoop = async (): Promise<void> => {
+                    while (!fatalError) {
+                        this.assertNotCancelled();
+                        if (approvedCount >= maxFrames) {
+                            return;
                         }
-                    } catch (err) {
-                        if (this.cancelled || isFatalHighlightError(err)) {
-                            throw err;
+                        const idx = nextIndex;
+                        if (idx >= candidateFrames.length) {
+                            return;
                         }
-                        // Skip individual frame triage errors cleanly.
+                        nextIndex += 1;
+                        const cand = candidateFrames[idx];
+                        if (!cand) {
+                            continue;
+                        }
+
+                        const contextText = scoredSegments
+                            .filter((s) => Math.abs(s.startSec - cand.timestampSec) <= 20)
+                            .map((s) => `[${s.timestamp}] ${s.text}`)
+                            .join(" ")
+                            .slice(0, 420);
+
+                        try {
+                            const decision = await this.triageFrameWithVlm(
+                                cand.filePath,
+                                cand.timestampSec,
+                                contextText,
+                                effectiveBaseUrl,
+                                settings.imageCaptureDensity === "high",
+                            );
+                            if (decision && decision.interesting && decision.caption) {
+                                results[idx] = {
+                                    tempFilePath: cand.filePath,
+                                    timestampSec: cand.timestampSec,
+                                    kind: decision.kind,
+                                    caption: decision.caption,
+                                };
+                                approvedCount += 1;
+                            }
+                        } catch (err) {
+                            if (this.cancelled || isFatalHighlightError(err)) {
+                                fatalError = err;
+                                return;
+                            }
+                            vlmErrorCount += 1;
+                            lastVlmError = err instanceof Error ? err.message : String(err);
+                        } finally {
+                            completedCount += 1;
+                            onPercent(
+                                75 + (completedCount / candidateFrames.length) * 24,
+                                `Gemma 4 VLM frame triage (${completedCount}/${candidateFrames.length})`,
+                            );
+                        }
                     }
+                };
+
+                await Promise.all(Array.from({ length: concurrency }, () => workerLoop()));
+                if (fatalError) {
+                    throw fatalError;
+                }
+
+                for (const item of results) {
+                    if (item) {
+                        keptFrames.push(item);
+                        if (keptFrames.length >= maxFrames) {
+                            break;
+                        }
+                    }
+                }
+
+                if (keptFrames.length === 0 && vlmErrorCount > 0) {
+                    new Notice(
+                        `VLM image triage failed for ${vlmErrorCount}/${candidateFrames.length} frame(s): ${lastVlmError}`,
+                        8000,
+                    );
+                }
+            } else if (settings.captureInterestingImages && candidateFrames.length === 0) {
+                new Notice("No candidate video frames were extracted (ffmpeg/stream error or empty video).", 6000);
+            }
+
+            let summary: TranscriptSummary | undefined;
+            if (settings.generateSummary && scoredSegments.length > 0) {
+                this.assertNotCancelled();
+                onPercent(wantVlm ? 96 : 90, "Generating structured summary");
+                try {
+                    const generated = await generateStructuredSummary(title, scoredSegments, effectiveBaseUrl);
+                    if (generated) {
+                        summary = generated;
+                    } else {
+                        new Notice("Summary generation returned empty or unparseable JSON.", 6000);
+                    }
+                } catch (err) {
+                    if (this.cancelled || isFatalHighlightError(err)) {
+                        throw err;
+                    }
+                    const msg = err instanceof Error ? err.message : String(err);
+                    new Notice(`Summary generation failed: ${msg}`, 8000);
                 }
             }
 
             onPercent(100, "Done");
-            return { segments: scoredSegments, frames: keptFrames };
+            return { segments: scoredSegments, frames: keptFrames, summary };
         } finally {
             if (managedServer) {
                 this.activeProcesses.delete(managedServer);
@@ -1833,32 +2042,21 @@ export class TranscribePipelineRunner {
     }
 
     private async callLlamaServer(prompt: string, baseUrl: string): Promise<string> {
-        const endpoint = `${baseUrl.replace(/\/+$/, "")}/v1/chat/completions`;
-        const response = await requestUrl({
-            url: endpoint,
-            method: "POST",
-            headers: {
-                "Content-Type": "application/json",
-            },
-            body: JSON.stringify({
-                temperature: 0.1,
-                messages: [
-                    {
-                        role: "system",
-                        content: "You extract key sentence IDs and return strictly a JSON array of integers.",
-                    },
-                    {
-                        role: "user",
-                        content: prompt,
-                    },
-                ],
-            }),
-        });
-
-        const data = response.json as {
-            choices?: Array<{ message?: { content?: string } }>;
-        };
-        return data.choices?.[0]?.message?.content ?? "[]";
+        const content = await callLlamaChat(
+            baseUrl,
+            [
+                {
+                    role: "system",
+                    content: "You extract key sentence IDs and return strictly a JSON array of integers.",
+                },
+                {
+                    role: "user",
+                    content: prompt,
+                },
+            ],
+            { temperature: 0.1 },
+        );
+        return content || "[]";
     }
 
     private async triageFrameWithVlm(
@@ -1866,58 +2064,50 @@ export class TranscribePipelineRunner {
         timestampSec: number,
         nearbyTranscript: string,
         baseUrl: string,
+        highDensity = false,
     ): Promise<VlmTriageDecision | null> {
         const bytes = await fs.readFile(framePath);
         const base64 = bytes.toString("base64");
-        const endpoint = `${baseUrl.replace(/\/+$/, "")}/v1/chat/completions`;
+
+        const criteria = highDensity
+            ? "Keep any frame with useful visual information (slides, text overlays, UI, diagrams, plots, equations, code, or illustrative scenes). Reject only blank screens, pure talking-head webcams with no text/visuals, or sponsor/outro cards."
+            : "Decide if this video frame is visually informative for study notes (e.g. a plot, diagram, equation, code snippet, technical slide, or visual concept). Reject talking heads, webcams, intros/outros, blank screens, and sponsor segments.";
 
         const userText = [
             `Timestamp: ${formatTimestamp(timestampSec)}.`,
             nearbyTranscript ? `Nearby transcript: ${nearbyTranscript}` : "",
-            'Decide if this video frame is visually informative for study notes (e.g. a plot, diagram, equation, code snippet, technical slide, or visual concept). Reject talking heads, webcams, intros/outros, blank screens, and sponsor segments.',
+            criteria,
             'Return ONLY strict JSON: {"interesting": boolean, "kind": "plot"|"diagram"|"equation"|"code"|"slide"|"concept"|"none", "caption": "<1 concise learning takeaway>"}',
         ]
             .filter(Boolean)
             .join("\n");
 
-        const response = await requestUrl({
-            url: endpoint,
-            method: "POST",
-            headers: {
-                "Content-Type": "application/json",
-            },
-            body: JSON.stringify({
-                temperature: 0.1,
-                max_tokens: 180,
-                messages: [
-                    {
-                        role: "system",
-                        content:
-                            "You triage video frames for study notes and return strictly a single JSON object with keys interesting, kind, and caption.",
-                    },
-                    {
-                        role: "user",
-                        content: [
-                            {
-                                type: "image_url",
-                                image_url: {
-                                    url: `data:image/jpeg;base64,${base64}`,
-                                },
+        const content = await callLlamaChat(
+            baseUrl,
+            [
+                {
+                    role: "system",
+                    content:
+                        "You triage video frames for study notes and return strictly a single JSON object with keys interesting, kind, and caption. Do not output <think> tags or extra reasoning.",
+                },
+                {
+                    role: "user",
+                    content: [
+                        {
+                            type: "image_url",
+                            image_url: {
+                                url: `data:image/jpeg;base64,${base64}`,
                             },
-                            {
-                                type: "text",
-                                text: userText,
-                            },
-                        ],
-                    },
-                ],
-            }),
-        });
-
-        const data = response.json as {
-            choices?: Array<{ message?: { content?: string } }>;
-        };
-        const content = data.choices?.[0]?.message?.content ?? "";
+                        },
+                        {
+                            type: "text",
+                            text: userText,
+                        },
+                    ],
+                },
+            ],
+            { temperature: 0.1, maxTokens: 2048, disableThinking: true },
+        );
         return parseVlmTriageJson(content);
     }
 }

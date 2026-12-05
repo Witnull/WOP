@@ -7,6 +7,8 @@ export interface InstaNoteSettings {
     defaultOpenPage: string;
     restoreLastTab: boolean;
     lastOpenedNotePath: string;
+    lastOpenedTabPaths: string[];
+    lastActiveTabIndex: number;
     filenamePrefix: string;
     popoutWidth: number;
     popoutHeight: number;
@@ -23,6 +25,8 @@ export const DEFAULT_INSTA_NOTE_SETTINGS: InstaNoteSettings = {
     defaultOpenPage: "",
     restoreLastTab: true,
     lastOpenedNotePath: "",
+    lastOpenedTabPaths: [],
+    lastActiveTabIndex: 0,
     filenamePrefix: "Untitled",
     popoutWidth: 480,
     popoutHeight: 600,
@@ -74,12 +78,25 @@ export function normalizeInstaNoteSettings(
     const rawOpacity = parseFiniteNumber(data?.opacity);
     const prefix = String(data?.filenamePrefix ?? DEFAULT_INSTA_NOTE_SETTINGS.filenamePrefix).trim();
 
+    const rawTabPaths = Array.isArray(data?.lastOpenedTabPaths)
+        ? data.lastOpenedTabPaths
+            .map((entry) => cleanVaultPath(entry))
+            .filter((entry) => entry.length > 0)
+            .slice(0, 30)
+        : [];
+    const rawActiveIdx = parseFiniteNumber(data?.lastActiveTabIndex);
+    const lastActiveTabIndex = rawActiveIdx !== null && rawTabPaths.length > 0
+        ? clamp(Math.floor(rawActiveIdx), 0, rawTabPaths.length - 1)
+        : 0;
+
     return {
         enabled: data?.enabled ?? DEFAULT_INSTA_NOTE_SETTINGS.enabled,
         defaultFolder: cleanVaultPath(data?.defaultFolder),
         defaultOpenPage: cleanVaultPath(data?.defaultOpenPage),
         restoreLastTab: data?.restoreLastTab ?? DEFAULT_INSTA_NOTE_SETTINGS.restoreLastTab,
         lastOpenedNotePath: cleanVaultPath(data?.lastOpenedNotePath),
+        lastOpenedTabPaths: rawTabPaths,
+        lastActiveTabIndex,
         filenamePrefix: prefix || DEFAULT_INSTA_NOTE_SETTINGS.filenamePrefix,
         popoutWidth: rawW !== null
             ? clamp(Math.round(rawW), 280, 2400)
@@ -139,8 +156,8 @@ export class InstaNoteSettingsRenderer {
         });
 
         new Setting(containerEl)
-            .setName("Restore last opened tab")
-            .setDesc("Remember the last note opened in Insta Note and reopen it automatically next time.")
+            .setName("Restore last opened tabs")
+            .setDesc("Save all open tabs in the Insta Note popout and reopen them automatically next time.")
             .addToggle((toggle) =>
                 toggle.setValue(cfg.restoreLastTab).onChange(async (value) => {
                     cfg.restoreLastTab = value;
@@ -164,7 +181,7 @@ export class InstaNoteSettingsRenderer {
 
         new Setting(containerEl)
             .setName("Default popout opacity")
-            .setDesc("Initial window transparency (0.30 to 1.00). Also adjustable live from the Insta Note bar.")
+            .setDesc("Initial window transparency (0.30 to 1.00).")
             .addSlider((slider) =>
                 slider
                     .setLimits(0.3, 1, 0.05)

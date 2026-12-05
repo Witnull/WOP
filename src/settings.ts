@@ -1,4 +1,4 @@
-import { App, Notice, PluginSettingTab, Setting } from "obsidian";
+import { App, Notice, Platform, PluginSettingTab, Setting } from "obsidian";
 import type MyPlugin from "./main";
 import { normalizeSettings } from "./normalizeSettings";
 
@@ -62,6 +62,22 @@ import {
     PerNoteEncryptSettings,
     PerNoteEncryptSettingsRenderer,
 } from "./modules/perNoteEncrypt/settings";
+import {
+    DEFAULT_LLM_SETTINGS,
+    LlmSettings,
+    LlmSettingsRenderer,
+    isLlmConfigured,
+} from "./modules/llm/settings";
+import {
+    DEFAULT_TRANSLATE_SETTINGS,
+    TranslateSettings,
+    TranslateSettingsRenderer,
+} from "./modules/translate/settings";
+import {
+    DEFAULT_TEXT_FORMAT_SETTINGS,
+    TextFormatSettings,
+    TextFormatSettingsRenderer,
+} from "./modules/textFormat/settings";
 
 const MODULE_SLASH = "slash";
 const MODULE_VARIABLE_PARSER = "variable-parser";
@@ -75,6 +91,9 @@ const MODULE_INSTA_NOTE = "insta-note";
 const MODULE_TRANSCRIBE = "transcribe";
 const MODULE_HOMEPAGE = "homepage";
 const MODULE_PER_NOTE_ENCRYPT = "per-note-encrypt";
+const MODULE_LLM = "llm";
+const MODULE_TRANSLATE = "translate";
+const MODULE_TEXT_FORMAT = "text-format";
 
 type ModuleId =
     | typeof MODULE_SLASH
@@ -88,11 +107,15 @@ type ModuleId =
     | typeof MODULE_INSTA_NOTE
     | typeof MODULE_TRANSCRIBE
     | typeof MODULE_HOMEPAGE
-    | typeof MODULE_PER_NOTE_ENCRYPT;
+    | typeof MODULE_PER_NOTE_ENCRYPT
+    | typeof MODULE_LLM
+    | typeof MODULE_TRANSLATE
+    | typeof MODULE_TEXT_FORMAT;
 
 interface ModuleTabSpec {
     id: ModuleId;
     label: string;
+    desktopOnly?: boolean;
     isEnabled: (settings: MyPluginSettings) => boolean;
 }
 
@@ -104,11 +127,14 @@ const MODULE_TABS: ModuleTabSpec[] = [
     { id: MODULE_CODE_EXECUTOR, label: "<> Code", isEnabled: (s) => s.codeExecutor.enabled },
     { id: MODULE_FILE_TREE_COLORS, label: "Tree colors", isEnabled: (s) => s.fileTreeColoring.enabled },
     { id: MODULE_AUTO_FOLDERNOTE_N_RENAME, label: "Folder note", isEnabled: (s) => s.autoFolderNoteAndRename.enabled },
-    { id: MODULE_ASSISTANT_DOT, label: "Assistant dot", isEnabled: (s) => s.assistantDot.enabled },
-    { id: MODULE_INSTA_NOTE, label: "Insta note", isEnabled: (s) => s.instaNote.enabled },
-    { id: MODULE_TRANSCRIBE, label: "Transcribe", isEnabled: (s) => s.transcribe.enabled },
+    { id: MODULE_ASSISTANT_DOT, label: "Assistant dot", desktopOnly: true, isEnabled: (s) => Platform.isDesktopApp && s.assistantDot.enabled },
+    { id: MODULE_INSTA_NOTE, label: "Insta note", desktopOnly: true, isEnabled: (s) => Platform.isDesktopApp && s.instaNote.enabled },
+    { id: MODULE_TRANSCRIBE, label: "Transcribe", desktopOnly: true, isEnabled: (s) => Platform.isDesktopApp && s.transcribe.enabled },
     { id: MODULE_HOMEPAGE, label: "Homepage", isEnabled: (s) => s.homepage.enabled },
-    { id: MODULE_PER_NOTE_ENCRYPT, label: "Encrypt", isEnabled: (s) => s.perNoteEncrypt.enabled },
+    { id: MODULE_PER_NOTE_ENCRYPT, label: "Encrypt", desktopOnly: true, isEnabled: (s) => Platform.isDesktopApp && s.perNoteEncrypt.enabled },
+    { id: MODULE_LLM, label: "LLM", isEnabled: (s) => isLlmConfigured(s.llm) },
+    { id: MODULE_TRANSLATE, label: "Translate", isEnabled: (s) => s.translate.enabled && isLlmConfigured(s.llm) },
+    { id: MODULE_TEXT_FORMAT, label: "Text format", isEnabled: (s) => s.textFormat.enabled },
 ];
 
 export interface MyPluginSettings {
@@ -124,6 +150,9 @@ export interface MyPluginSettings {
     transcribe: TranscribeSettings;
     homepage: HomepageSettings;
     perNoteEncrypt: PerNoteEncryptSettings;
+    llm: LlmSettings;
+    translate: TranslateSettings;
+    textFormat: TextFormatSettings;
 }
 
 export const DEFAULT_SETTINGS: MyPluginSettings = {
@@ -139,6 +168,9 @@ export const DEFAULT_SETTINGS: MyPluginSettings = {
     transcribe: DEFAULT_TRANSCRIBE_SETTINGS,
     homepage: DEFAULT_HOMEPAGE_SETTINGS,
     perNoteEncrypt: DEFAULT_PER_NOTE_ENCRYPT_SETTINGS,
+    llm: DEFAULT_LLM_SETTINGS,
+    translate: DEFAULT_TRANSLATE_SETTINGS,
+    textFormat: DEFAULT_TEXT_FORMAT_SETTINGS,
 };
 
 const MODULE_SETTINGS_KEYS: ReadonlyArray<keyof MyPluginSettings> = [
@@ -154,6 +186,9 @@ const MODULE_SETTINGS_KEYS: ReadonlyArray<keyof MyPluginSettings> = [
     "transcribe",
     "homepage",
     "perNoteEncrypt",
+    "llm",
+    "translate",
+    "textFormat",
 ];
 
 interface UnifiedBackupPayload {
@@ -193,6 +228,9 @@ export class WopSettingTab extends PluginSettingTab {
     private readonly transcribeRenderer: TranscribeSettingsRenderer;
     private readonly homepageRenderer: HomepageSettingsRenderer;
     private readonly perNoteEncryptRenderer: PerNoteEncryptSettingsRenderer;
+    private readonly llmRenderer: LlmSettingsRenderer;
+    private readonly translateRenderer: TranslateSettingsRenderer;
+    private readonly textFormatRenderer: TextFormatSettingsRenderer;
 
     constructor(app: App, plugin: MyPlugin) {
         super(app, plugin);
@@ -209,6 +247,9 @@ export class WopSettingTab extends PluginSettingTab {
         this.transcribeRenderer = new TranscribeSettingsRenderer(plugin);
         this.homepageRenderer = new HomepageSettingsRenderer(plugin);
         this.perNoteEncryptRenderer = new PerNoteEncryptSettingsRenderer(plugin);
+        this.llmRenderer = new LlmSettingsRenderer(plugin);
+        this.translateRenderer = new TranslateSettingsRenderer(plugin);
+        this.textFormatRenderer = new TextFormatSettingsRenderer(plugin);
     }
 
     display(): void {
@@ -307,8 +348,22 @@ export class WopSettingTab extends PluginSettingTab {
         this.refreshStatusDots();
         modulePanelEl.empty();
 
+        const activeSpec = MODULE_TABS.find((t) => t.id === this.activeModuleId);
+        if (activeSpec?.desktopOnly && !Platform.isDesktopApp) {
+            const banner = modulePanelEl.createDiv({ cls: "wop-llm-status-banner is-missing" });
+            banner.setText(
+                `${activeSpec.label} requires Obsidian Desktop and is automatically disabled on mobile.`,
+            );
+            return;
+        }
+
         const rerenderPanel = () => this.renderActivePanel();
         const refreshDots = () => this.refreshStatusDots();
+        const openLlmTab = () => {
+            this.activeModuleId = MODULE_LLM;
+            this.updateActiveTabState();
+            this.renderActivePanel();
+        };
 
         if (this.activeModuleId === MODULE_SLASH) {
             this.slashRenderer.render(modulePanelEl, rerenderPanel);
@@ -329,11 +384,17 @@ export class WopSettingTab extends PluginSettingTab {
         } else if (this.activeModuleId === MODULE_INSTA_NOTE) {
             this.instaNoteRenderer.render(modulePanelEl, refreshDots);
         } else if (this.activeModuleId === MODULE_TRANSCRIBE) {
-            this.transcribeRenderer.render(modulePanelEl, rerenderPanel);
+            this.transcribeRenderer.render(modulePanelEl, rerenderPanel, openLlmTab);
         } else if (this.activeModuleId === MODULE_HOMEPAGE) {
             this.homepageRenderer.render(modulePanelEl, rerenderPanel);
         } else if (this.activeModuleId === MODULE_PER_NOTE_ENCRYPT) {
             this.perNoteEncryptRenderer.render(modulePanelEl, refreshDots);
+        } else if (this.activeModuleId === MODULE_LLM) {
+            this.llmRenderer.render(modulePanelEl, rerenderPanel);
+        } else if (this.activeModuleId === MODULE_TRANSLATE) {
+            this.translateRenderer.render(modulePanelEl, rerenderPanel, openLlmTab);
+        } else if (this.activeModuleId === MODULE_TEXT_FORMAT) {
+            this.textFormatRenderer.render(modulePanelEl, rerenderPanel);
         }
     }
 
